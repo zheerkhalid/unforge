@@ -17,7 +17,7 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 </p>
 
 <p>
-  <img alt="Single EXE" src="https://img.shields.io/badge/single%20EXE-no%20installer-10C98F?style=flat-square&logo=files&logoColor=white" />
+  <img alt="Setup and portable" src="https://img.shields.io/badge/setup%20%2B%20portable-no%20runtimes-10C98F?style=flat-square&logo=files&logoColor=white" />
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square&logo=shield&logoColor=white" />
   <img alt="Registry backup" src="https://img.shields.io/badge/registry-backed%20up%20first-086FA8?style=flat-square" />
   <img alt="Recycle Bin" src="https://img.shields.io/badge/deletes%20to-Recycle%20Bin-086FA8?style=flat-square" />
@@ -115,7 +115,13 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 
 ## 📥 Download
 
-Grab **`UnForge.exe`** from the [**latest release**](https://github.com/zheerkhalid/unforge/releases/latest). It is a single portable 4.6 MB EXE with no installer and no runtimes.
+Get it from the [**latest release**](https://github.com/zheerkhalid/unforge/releases/latest):
+
+| File | What it is |
+|---|---|
+| `UnForge-Setup.exe` | Installer with Start Menu and desktop shortcuts and an uninstaller |
+| `UnForge-x.y.z-portable-x64.zip` | Portable: unzip and run, nothing is installed |
+| `UnForge.exe` | The bare 4.6 MB EXE |
 
 Windows asks for administrator rights when you start it. UnForge needs them to remove files in Program Files and system-wide registry entries. Without them it still works for per-user programs, and the header shows a **Restart as administrator** button.
 
