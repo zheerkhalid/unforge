@@ -41,6 +41,8 @@ pub struct Env {
     /// `Start Menu\Programs` folders.
     pub start_menus: Vec<PathBuf>,
     pub desktops: Vec<PathBuf>,
+    /// Folders that hold pinned shortcuts (Quick Launch, taskbar pins below it).
+    pub pin_dirs: Vec<PathBuf>,
     /// Startup folders with the hive whose `StartupApproved` key governs them.
     pub startup_folders: Vec<(PathBuf, Hive)>,
     /// `AppData\Local\Packages` (Store app data).
@@ -195,6 +197,10 @@ impl Env {
         }
         rules.add_root(&start_user.to_string_lossy());
         rules.add_root(&start_common.to_string_lossy());
+        let quick_launch = roaming.join("Microsoft\\Internet Explorer\\Quick Launch");
+        for sub in ["User Pinned\\TaskBar", "User Pinned\\StartMenu"] {
+            rules.add_root(&quick_launch.join(sub).to_string_lossy());
+        }
 
         Env {
             sandbox: false,
@@ -208,6 +214,7 @@ impl Env {
             ],
             start_menus: vec![start_user, start_common],
             desktops,
+            pin_dirs: vec![quick_launch],
             packages_dir: Some(local.join("Packages")),
             rules,
             app_dir: local.join("UnForge"),
@@ -247,6 +254,9 @@ impl Env {
         }
         rules.add_root(&start_menu.to_string_lossy());
         rules.add_root(&base.to_string_lossy());
+        let quick_launch =
+            base.join("AppData\\Roaming\\Microsoft\\Internet Explorer\\Quick Launch");
+        rules.add_root(&quick_launch.join("User Pinned\\TaskBar").to_string_lossy());
         Env {
             sandbox: true,
             reg_roots: vec![root],
@@ -256,6 +266,7 @@ impl Env {
             startup_folders: vec![(start_menu.join("Startup"), Hive::Hkcu)],
             start_menus: vec![start_menu],
             desktops,
+            pin_dirs: vec![quick_launch],
             packages_dir: Some(base.join("AppData\\Local\\Packages")),
             rules,
             app_dir: base.join("UnForgeData"),

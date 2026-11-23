@@ -221,11 +221,20 @@ struct Collector<'a> {
     guard: &'a Guard,
     depth: Depth,
     program: &'a str,
+    /// Added to the reason of "Unsure" items (why they are not trusted).
+    low_note: Option<String>,
     items: Vec<Leftover>,
     seen: HashSet<String>,
 }
 
 impl Collector<'_> {
+    fn reason(&self, confidence: Confidence, reason: &str) -> String {
+        match (&self.low_note, confidence) {
+            (Some(note), Confidence::Low) => format!("{reason} ({note})"),
+            _ => reason.to_string(),
+        }
+    }
+
     fn add_path(&mut self, path: &Path, group: Group, confidence: Confidence, reason: &str) {
         let display = path.to_string_lossy().into_owned();
         if !self.depth.includes(confidence) || !self.guard.allows(&display) {
@@ -240,7 +249,7 @@ impl Collector<'_> {
         self.items.push(Leftover {
             group,
             display,
-            reason: reason.to_string(),
+            reason: self.reason(confidence, reason),
             size: 0,
             is_dir: meta.is_dir(),
             confidence,
@@ -260,7 +269,7 @@ impl Collector<'_> {
         self.items.push(Leftover {
             group: Group::Registry,
             display,
-            reason: reason.to_string(),
+            reason: self.reason(confidence, reason),
             size: 0,
             is_dir: true,
             confidence,
@@ -375,6 +384,9 @@ pub fn scan(
         guard: &guard,
         depth,
         program: &target.name,
+        low_note: matcher
+            .sibling()
+            .map(|other| format!("{other} is still installed and may share it")),
         items: Vec::new(),
         seen: HashSet::new(),
     };
@@ -432,6 +444,10 @@ pub fn scan(
         }
         for desktop in &env.desktops {
             scan_shortcuts(&mut c, &matcher, desktop, 0, 0, false);
+        }
+        // Taskbar and Quick Launch pins survive most uninstallers as dead icons.
+        for pins in &env.pin_dirs {
+            scan_pins(&mut c, &matcher, pins, 0);
         }
     }
 
@@ -641,6 +657,43 @@ fn scan_shortcuts(
                 (Confidence::Medium, "Shortcut named after the program")
             };
             c.add_path(&path, Group::Shortcuts, conf, reason);
+        }
+    }
+}
+
+/// Pinned shortcuts (taskbar, Quick Launch). Only the strongest proof counts
+/// here: the shortcut opens a file inside the install folder.
+fn scan_pins(c: &mut Collector, m: &Matcher, dir: &Path, level: usize) {
+    let Some(install) = m.install_dir() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            if level < 3 {
+                scan_pins(c, m, &path, level + 1);
+            }
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if !name.ends_with(".lnk") {
+            continue;
+        }
+        let bytes = match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() <= 1024 * 1024 => std::fs::read(&path).unwrap_or_default(),
+            _ => continue,
+        };
+        if lnk::references(&bytes, install) {
+            c.add_path(
+                &path,
+                Group::Shortcuts,
+                Confidence::High,
+                "Pinned shortcut that opens a file in the install folder",
+            );
         }
     }
 }
@@ -883,5 +936,134 @@ mod tests {
         // A recorded but protected location is ignored.
         t.install_location = "C:\\Program Files".into();
         assert_eq!(resolve_install_dir(&t, &guard, &[]), None);
+    }
+
+    /// A throwaway machine: folders under the temp folder, and a registry
+    /// prefix that does not exist (so nothing is read from the real registry).
+    fn sandbox(tag: &str) -> (PathBuf, Env) {
+        let base = std::env::temp_dir().join(format!("unforge-scan-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let env = Env::sandbox(&base, "Software\\UnForgeTest\\ScanUnit-Missing");
+        for d in env
+            .program_dirs
+            .iter()
+            .chain(&env.data_dirs)
+            .chain(&env.start_menus)
+            .chain(&env.desktops)
+            .chain(&env.pin_dirs)
+        {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        (base, env)
+    }
+
+    fn run(env: &Env, target: &ScanTarget, others: &[Other], depth: Depth) -> Vec<Leftover> {
+        scan(
+            env,
+            target,
+            others,
+            depth,
+            &SystemItems::default(),
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+    }
+
+    #[test]
+    fn pinned_shortcuts_into_the_install_folder_are_found() {
+        let (base, env) = sandbox("pins");
+        let install = env.program_dirs[0].join("Photo Studio");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join("app.exe"), b"x").unwrap();
+        let taskbar = env.pin_dirs[0].join("User Pinned\\TaskBar");
+        std::fs::create_dir_all(&taskbar).unwrap();
+        let ours = taskbar.join("Photo Studio.lnk");
+        std::fs::write(
+            &ours,
+            lnk::build(&install.join("app.exe").to_string_lossy()),
+        )
+        .unwrap();
+        // A pin for something else, and one that is merely named like the program.
+        let other = taskbar.join("Other.lnk");
+        std::fs::write(&other, lnk::build("C:\\Somewhere Else\\other.exe")).unwrap();
+        let named = env.pin_dirs[0].join("Photo Studio.lnk");
+        std::fs::write(&named, lnk::build("C:\\Somewhere Else\\ps.exe")).unwrap();
+
+        let target = ScanTarget {
+            name: "Photo Studio".into(),
+            publisher: "Northwind Labs".into(),
+            install_location: install.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let found = run(&env, &target, &[], Depth::Deep);
+        let pins: Vec<&Leftover> = found
+            .iter()
+            .filter(|l| l.reason.starts_with("Pinned shortcut"))
+            .collect();
+        assert_eq!(pins.len(), 1, "{found:?}");
+        assert_eq!(pins[0].action, Action::Path(ours));
+        assert_eq!(pins[0].confidence, Confidence::High);
+        assert_eq!(pins[0].group, Group::Shortcuts);
+        assert!(!found
+            .iter()
+            .any(|l| l.action == Action::Path(other.clone())));
+        assert!(!found
+            .iter()
+            .any(|l| l.action == Action::Path(named.clone())));
+        // The pin folders themselves can never be proposed.
+        assert!(env.rules.is_protected(&taskbar.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn data_shared_with_another_installed_version_is_not_ticked() {
+        let (base, env) = sandbox("sibling");
+        let install = env.program_dirs[0].join("Runner 3.11");
+        let shared = env.data_dirs[1].join("Runner");
+        let own = env.data_dirs[1].join("Runner 3.11");
+        for d in [&install, &shared, &own] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("file.bin"), b"data").unwrap();
+        }
+        let target = ScanTarget {
+            name: "Runner 3.11.4 (64-bit)".into(),
+            install_location: install.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let sibling = Other {
+            name: "Runner 3.12.5 (64-bit)".into(),
+            publisher: String::new(),
+            install_dir: env.program_dirs[0]
+                .join("Runner 3.12")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let conf_of = |found: &[Leftover], p: &Path| {
+            found
+                .iter()
+                .find(|l| l.action == Action::Path(p.to_path_buf()))
+                .map(|l| (l.confidence, l.reason.clone()))
+        };
+
+        // Alone, the shared-looking folder is simply the program's.
+        let alone = run(&env, &target, &[], Depth::Deep);
+        assert_eq!(conf_of(&alone, &shared).unwrap().0, Confidence::High);
+
+        // With 3.12 still installed it is only offered in a deep scan, unticked,
+        // and the reason says why.
+        let others = [sibling];
+        let deep = run(&env, &target, &others, Depth::Deep);
+        let (conf, reason) = conf_of(&deep, &shared).unwrap();
+        assert_eq!(conf, Confidence::Low);
+        assert!(
+            reason.contains("Runner 3.12.5 (64-bit) is still installed"),
+            "{reason}"
+        );
+        assert_eq!(conf_of(&deep, &own).unwrap().0, Confidence::High);
+        assert_eq!(conf_of(&deep, &install).unwrap().0, Confidence::High);
+        let moderate = run(&env, &target, &others, Depth::Moderate);
+        assert!(conf_of(&moderate, &shared).is_none());
+        assert!(conf_of(&moderate, &install).is_some());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

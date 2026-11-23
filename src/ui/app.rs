@@ -6,10 +6,12 @@ use super::widgets;
 use super::wizard::{WizMsg, Wizard};
 use crate::backup::{self, HistoryEntry};
 use crate::env::{self, Env};
+use crate::extensions::{self, Extension};
 use crate::icons::IconImage;
 use crate::model::Program;
 use crate::programs::Broken;
 use crate::settings::Settings;
+use crate::snapshot::{self, ChangeSet};
 use crate::startup::StartupEntry;
 use crate::{appx, demo, icons, programs, startup, sys};
 use eframe::egui::{
@@ -31,7 +33,8 @@ pub struct Options {
     /// Render one frame of the chosen view to this PNG, then exit.
     pub screenshot: Option<PathBuf>,
     /// Which tab / panel to open first (`programs`, `store`, `startup`, `broken`,
-    /// `history`, `settings`, `details`, `wizard`, `wizard-prepare`, `wizard-done`, `about`).
+    /// `history`, `settings`, `details`, `wizard`, `wizard-prepare`, `wizard-done`, `about`,
+    /// `extensions`, `changes`, `confirm`, `wizard-running`).
     pub view: Option<String>,
     /// Force the light theme (for screenshots).
     pub light: bool,
@@ -47,7 +50,9 @@ pub enum Tab {
     Programs,
     Store,
     Startup,
+    Extensions,
     Broken,
+    Changes,
     History,
     Settings,
 }
@@ -78,6 +83,7 @@ pub enum Msg {
     Icon(u64, String, IconImage),
     Size(u64, String, u64),
     Startup(Vec<StartupEntry>),
+    Extensions(Vec<Extension>),
     Wizard(WizMsg),
     Toast(String, bool),
     /// A background job changed the registry / history: reload what is shown.
@@ -89,6 +95,7 @@ pub enum ConfirmAction {
     DeleteStartup(String),
     RemoveBroken(String),
     RestoreBackup(String),
+    ClearChanges,
 }
 
 pub struct Confirm {
@@ -140,6 +147,18 @@ pub struct App {
     pub(super) startup_loading: bool,
     pub(super) history: Vec<HistoryEntry>,
     pub(super) history_open: Option<usize>,
+    pub(super) extensions: Vec<Extension>,
+    pub(super) extensions_loaded: bool,
+    pub(super) extensions_loading: bool,
+    pub(super) ext_filter: Option<extensions::Browser>,
+    pub(super) ext_cancel: Arc<AtomicBool>,
+    /// What changed between the times UnForge was opened, newest first.
+    pub(super) changes: Vec<ChangeSet>,
+    /// The list generation that was last written to the snapshot file.
+    snapshot_generation: u64,
+    /// Scroll offset and visible height of the program list (for the arrow keys).
+    pub(super) list_scroll: (f32, f32),
+    pub(super) scroll_to: Option<f32>,
 
     pub(super) wizard: Option<Wizard>,
     pub(super) confirm: Option<Confirm>,
@@ -239,6 +258,15 @@ impl App {
             startup_loaded: false,
             startup_loading: false,
             history_open: None,
+            extensions: Vec::new(),
+            extensions_loaded: false,
+            extensions_loading: false,
+            ext_filter: None,
+            ext_cancel: Arc::new(AtomicBool::new(false)),
+            changes: Vec::new(),
+            snapshot_generation: 0,
+            list_scroll: (0.0, 0.0),
+            scroll_to: None,
             wizard: None,
             confirm: None,
             about_open: false,
@@ -256,6 +284,11 @@ impl App {
                 .clone()
                 .map(|(program, log)| super::wizard::Autopilot::new(program, log)),
         };
+        app.changes = if app.demo {
+            snapshot::demo(sys::today())
+        } else {
+            snapshot::timeline(&snapshot::load(&app.env.app_dir))
+        };
         app.reload_programs(ctx);
         app.apply_view(options.view.as_deref().unwrap_or("programs"));
         app
@@ -272,14 +305,30 @@ impl App {
                 self.history_open = Some(0);
             }
             "settings" => self.tab = Tab::Settings,
+            "extensions" => self.tab = Tab::Extensions,
+            "changes" => self.tab = Tab::Changes,
             "about" => self.about_open = true,
             "details" => self.selected = self.programs.first().map(|p| p.id.clone()),
+            // A Kurdish name and path, to check right-to-left text.
+            "rtl" if self.demo => {
+                if let Some(mut p) = self.programs.first().cloned() {
+                    p.id = "demo-rtl".into();
+                    p.name = "دەستنووسی کوردی Pro".into();
+                    p.publisher = "کۆمپانیای نموونە".into();
+                    p.install_location = "C:/Program Files/دەستنووس".replace('/', "\\");
+                    self.programs.insert(0, p);
+                    self.sort = (SortCol::Name, false);
+                    self.selected = Some("demo-rtl".into());
+                }
+            }
             "selection" => {
                 for p in self.programs.iter().take(6).skip(1).step_by(2) {
                     self.checked.insert(p.id.clone());
                 }
             }
-            "wizard" | "wizard-prepare" | "wizard-done" if self.demo => {
+            "wizard" | "wizard-prepare" | "wizard-done" | "wizard-running" | "confirm"
+                if self.demo =>
+            {
                 if let Some(p) = self
                     .programs
                     .iter()
@@ -288,14 +337,18 @@ impl App {
                 {
                     let mut w = Wizard::new(vec![p], false, &self.settings, self.elevated);
                     match view {
-                        "wizard" => w.demo_review(),
+                        "wizard" | "confirm" => w.demo_review(),
                         "wizard-done" => {
                             w.demo_review();
                             w.demo_finish();
                         }
+                        "wizard-running" => w.demo_running(),
                         _ => {}
                     }
                     self.wizard = Some(w);
+                    if view == "confirm" {
+                        self.wizard_ask_delete();
+                    }
                 }
             }
             _ => {}
@@ -433,10 +486,74 @@ impl App {
         });
     }
 
+    pub(super) fn reload_extensions(&mut self, ctx: &egui::Context) {
+        self.extensions_loaded = true;
+        if self.demo {
+            self.extensions = extensions::demo();
+            return;
+        }
+        if self.env.sandbox {
+            return; // the self-test never looks at the real browsers
+        }
+        let Some(roots) = extensions::Roots::real() else {
+            return;
+        };
+        self.ext_cancel.store(true, Ordering::SeqCst);
+        self.ext_cancel = Arc::new(AtomicBool::new(false));
+        self.extensions_loading = true;
+        let (tx, cancel, c) = (self.tx.clone(), self.ext_cancel.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let list = extensions::list(&roots, &cancel);
+            if !cancel.load(Ordering::SeqCst) {
+                let _ = tx.send(Msg::Extensions(list));
+                c.request_repaint();
+            }
+        });
+    }
+
+    /// Remembers what the program list looks like now, so that the Changes tab
+    /// can show what was installed, removed or updated since last time.
+    fn record_snapshot(&mut self) {
+        if self.demo
+            || self.env.sandbox
+            || self.programs_loading
+            || self.store_loading
+            || self.snapshot_generation == self.generation
+        {
+            return;
+        }
+        self.snapshot_generation = self.generation;
+        let store = self.store_error.is_none().then_some(self.store.as_slice());
+        let snap = snapshot::take(&self.programs, store, &sys::timestamp());
+        if let Ok(true) = snapshot::record(&self.env.app_dir, snap) {
+            self.changes = snapshot::timeline(&snapshot::load(&self.env.app_dir));
+        }
+    }
+
+    pub(super) fn clear_changes(&mut self) {
+        if self.demo {
+            self.changes.clear();
+            return;
+        }
+        match snapshot::clear(&self.env.app_dir) {
+            Ok(()) => {
+                self.changes.clear();
+                // Start again from the list as it is now.
+                self.snapshot_generation = 0;
+                self.record_snapshot();
+                self.toast("The list of changes was cleared.", false);
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
     pub(super) fn refresh_all(&mut self, ctx: &egui::Context) {
         self.reload_programs(ctx);
         if self.startup_loaded {
             self.reload_startup(ctx);
+        }
+        if self.extensions_loaded {
+            self.reload_extensions(ctx);
         }
         if !self.demo {
             self.history = backup::load_history(&self.env);
@@ -465,6 +582,7 @@ impl App {
                     self.programs = list;
                     self.programs_loading = false;
                     self.prune_selection();
+                    self.record_snapshot();
                 }
                 Msg::Store(g, result) if g == self.generation => {
                     self.store_loading = false;
@@ -476,6 +594,7 @@ impl App {
                         }
                     }
                     self.prune_selection();
+                    self.record_snapshot();
                 }
                 Msg::Broken(g, list) if g == self.generation => self.broken = list,
                 Msg::Icon(g, id, img) if g == self.generation => {
@@ -501,6 +620,10 @@ impl App {
                 Msg::Startup(list) => {
                     self.startup = list;
                     self.startup_loading = false;
+                }
+                Msg::Extensions(list) => {
+                    self.extensions = list;
+                    self.extensions_loading = false;
                 }
                 Msg::Wizard(m) => self.wizard_message(ctx, m),
                 Msg::Toast(text, error) => self.toast(text, error),
@@ -581,6 +704,15 @@ impl App {
         {
             self.uninstall_current_selection();
         }
+        if self.wizard.is_none()
+            && self.confirm.is_none()
+            && !self.about_open
+            && matches!(self.tab, Tab::Programs | Tab::Store)
+            && !ctx.wants_keyboard_input()
+            && ctx.memory(|m| m.focused().is_none())
+        {
+            self.list_keys(ctx);
+        }
     }
 
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
@@ -619,7 +751,10 @@ impl App {
             self.shot = None;
             return;
         }
-        let busy = self.programs_loading || self.store_loading || self.startup_loading;
+        let busy = self.programs_loading
+            || self.store_loading
+            || self.startup_loading
+            || self.extensions_loading;
         if !shot.requested && shot.frames > 40 && (!busy || shot.frames > 1500) {
             shot.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
@@ -672,6 +807,8 @@ impl App {
                                     Tab::Startup => "Search startup entries",
                                     Tab::History => "Search past uninstalls",
                                     Tab::Broken => "Search broken entries",
+                                    Tab::Extensions => "Search browser extensions",
+                                    Tab::Changes => "Search changes",
                                     Tab::Store => "Search Store apps",
                                     _ => "Search programs and publishers",
                                 };
@@ -756,7 +893,7 @@ impl App {
                     .iter()
                     .filter(|x| !x.is_system || self.settings.show_system)
                     .count();
-                let items: [(Tab, Icon, &str, Option<usize>); 6] = [
+                let items: [(Tab, Icon, &str, Option<usize>); 8] = [
                     (Tab::Programs, Icon::APPS, "Programs", Some(desktop_count)),
                     (Tab::Store, Icon::SHOP, "Store apps", Some(store_count)),
                     (
@@ -766,10 +903,22 @@ impl App {
                         self.startup_loaded.then_some(self.startup.len()),
                     ),
                     (
+                        Tab::Extensions,
+                        Icon::PUZZLE,
+                        "Extensions",
+                        self.extensions_loaded.then_some(self.extensions.len()),
+                    ),
+                    (
                         Tab::Broken,
                         Icon::REPAIR,
                         "Broken entries",
                         Some(self.broken.len()),
+                    ),
+                    (
+                        Tab::Changes,
+                        Icon::CHANGES,
+                        "Changes",
+                        Some(self.changes.iter().map(|c| c.changes.len()).sum()),
                     ),
                     (
                         Tab::History,
@@ -901,14 +1050,20 @@ impl App {
                         });
                 }
                 ui.add_space(12.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::danger_button(ui, &confirm.button, true).clicked() {
-                        decision = Some(true);
-                    }
-                    if widgets::ghost_button(ui, "Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                });
+                // A fixed-height row: a bare right-to-left layout inside a modal
+                // takes all the height it can get.
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 36.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if widgets::danger_button(ui, &confirm.button, true).clicked() {
+                            decision = Some(true);
+                        }
+                        if widgets::ghost_button(ui, "Cancel").clicked() {
+                            decision = Some(false);
+                        }
+                    },
+                );
             });
         if modal.should_close() && decision.is_none() {
             decision = Some(false);
@@ -930,6 +1085,7 @@ impl App {
             ConfirmAction::DeleteStartup(id) => self.startup_delete(ctx, &id),
             ConfirmAction::RemoveBroken(id) => self.broken_remove(ctx, &id),
             ConfirmAction::RestoreBackup(dir) => self.history_restore(ctx, dir),
+            ConfirmAction::ClearChanges => self.clear_changes(),
         }
     }
 
@@ -1083,6 +1239,9 @@ impl eframe::App for App {
         if self.tab == Tab::Startup && !self.startup_loaded {
             self.reload_startup(ctx);
         }
+        if self.tab == Tab::Extensions && !self.extensions_loaded {
+            self.reload_extensions(ctx);
+        }
 
         self.header(ctx);
         self.rail(ctx);
@@ -1113,6 +1272,8 @@ impl eframe::App for App {
                 .show(ctx, |ui| match self.tab {
                     Tab::Programs | Tab::Store => self.programs_ui(ui),
                     Tab::Startup => self.startup_ui(ui),
+                    Tab::Extensions => self.extensions_ui(ui),
+                    Tab::Changes => self.changes_ui(ui),
                     Tab::Broken => self.broken_ui(ui),
                     Tab::History => self.history_ui(ui),
                     Tab::Settings => self.settings_ui(ui),
@@ -1143,6 +1304,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.bg_cancel.store(true, Ordering::SeqCst);
+        self.ext_cancel.store(true, Ordering::SeqCst);
         if let Some(w) = &self.wizard {
             w.cancel.store(true, Ordering::SeqCst);
         }

@@ -1,4 +1,4 @@
-//! Exports the program list to CSV and HTML.
+//! Exports the program list to CSV, HTML and JSON.
 
 use crate::model::Program;
 use crate::util::fmt_size;
@@ -41,6 +41,53 @@ pub fn to_csv(programs: &[Program]) -> String {
         out.push_str("\r\n");
     }
     out
+}
+
+/// JSON for scripts and inventories: one object per program.
+pub fn to_json(programs: &[Program], generated: &str) -> String {
+    let items: Vec<serde_json::Value> = programs
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "publisher": p.publisher,
+                "version": p.version,
+                "size_bytes": p.size_bytes,
+                "installed": p.install_date.map(|d| d.iso()),
+                "type": source_label(p),
+                "system_component": p.is_system,
+                "install_location": p.install_location,
+                "uninstall_command": p.uninstall_string,
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "generated": generated,
+        "count": items.len(),
+        "programs": items,
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// The details of one program as plain text (for the clipboard).
+pub fn details_text(p: &Program) -> String {
+    let mut lines = vec![p.name.clone()];
+    let mut add = |label: &str, value: String| {
+        if !value.trim().is_empty() {
+            lines.push(format!("{label}: {value}"));
+        }
+    };
+    add("Publisher", p.publisher.clone());
+    add("Version", p.version.clone());
+    add("Size", p.size_bytes.map(fmt_size).unwrap_or_default());
+    add(
+        "Installed",
+        p.install_date.map(|d| d.iso()).unwrap_or_default(),
+    );
+    add("Type", source_label(p).to_string());
+    add("Install location", p.install_location.clone());
+    add("Uninstall command", p.uninstall_string.clone());
+    lines.join("\r\n")
 }
 
 pub fn html_escape(s: &str) -> String {
@@ -174,6 +221,42 @@ mod tests {
         );
         assert_eq!(lines[2], "'=Evil,,,,,,,,");
         assert!(csv.starts_with('\u{feff}'));
+    }
+
+    #[test]
+    fn json_document() {
+        let list = sample();
+        let text = to_json(&list, "2026-01-31 14:05:09");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["generated"], "2026-01-31 14:05:09");
+        assert_eq!(doc["count"], list.len());
+        let items = doc["programs"].as_array().unwrap();
+        assert_eq!(items.len(), list.len());
+        for (item, p) in items.iter().zip(&list) {
+            assert_eq!(item["name"], p.name.as_str());
+            assert_eq!(item["publisher"], p.publisher.as_str());
+            assert_eq!(item["size_bytes"].as_u64(), p.size_bytes);
+            assert_eq!(
+                item["installed"].as_str().map(String::from),
+                p.install_date.map(|d| d.iso())
+            );
+        }
+        assert_eq!(to_json(&[], "x").matches("\"count\": 0").count(), 1);
+    }
+
+    #[test]
+    fn details_for_the_clipboard() {
+        let list = sample();
+        let text = details_text(&list[0]);
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(list[0].name.as_str()));
+        assert!(text.contains(&format!("Version: {}", list[0].version)));
+        // Fields without a value are left out instead of printed empty.
+        let bare = Program {
+            name: "Bare".into(),
+            ..Default::default()
+        };
+        assert_eq!(details_text(&bare), "Bare");
     }
 
     #[test]

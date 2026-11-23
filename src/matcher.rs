@@ -451,6 +451,8 @@ struct NameKey {
     core: Vec<String>,
     /// Numeric words (versions, years).
     nums: Vec<String>,
+    /// Symbols that are part of a name's identity ("C++", "C#", "Notepad++").
+    marks: String,
 }
 
 fn is_numeric_word(w: &str) -> bool {
@@ -460,7 +462,10 @@ fn is_numeric_word(w: &str) -> bool {
 
 fn name_key(s: &str, stop: &[&str]) -> NameKey {
     let lower = s.to_lowercase();
-    let mut key = NameKey::default();
+    let mut key = NameKey {
+        marks: lower.chars().filter(|c| matches!(c, '+' | '#')).collect(),
+        ..Default::default()
+    };
     for w in lower
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -502,6 +507,9 @@ pub struct Matcher {
     other_names: HashSet<String>,
     other_dirs: Vec<String>,
     publisher_shared: bool,
+    /// Programs that stay installed and differ from this one only by version
+    /// numbers or 32/64-bit ("Tool 3" next to "Tool 4"): `(name, its numbers)`.
+    siblings: Vec<(String, Vec<String>)>,
 }
 
 impl Matcher {
@@ -516,8 +524,12 @@ impl Matcher {
             .collect();
         let mut other_names = HashSet::new();
         let mut publisher_shared = false;
+        let mut siblings = Vec::new();
         for o in others {
             let k = name_key(&o.name, NAME_STOP);
+            if !name.core.is_empty() && k.core == name.core && k.marks == name.marks {
+                siblings.push((o.name.clone(), k.nums.clone()));
+            }
             if !k.full.is_empty() && k.full != name.full {
                 other_names.insert(k.full);
             }
@@ -542,6 +554,30 @@ impl Matcher {
                 .filter(|d| !d.is_empty())
                 .collect(),
             publisher_shared,
+            siblings,
+        }
+    }
+
+    /// Another version (or the 32/64-bit twin) of this program that stays
+    /// installed. Folders and keys named after the program are then shared.
+    pub fn sibling(&self) -> Option<&str> {
+        self.siblings.first().map(|(name, _)| name.as_str())
+    }
+
+    /// With a sibling installed, a name match is only trusted when the
+    /// candidate carries a number that is ours and not the sibling's
+    /// ("Tool 3" while "Tool 4" stays); a plain "Tool" is shared.
+    fn cap_for_siblings(&self, c: &NameKey, conf: Confidence) -> Confidence {
+        if self.siblings.is_empty() {
+            return conf;
+        }
+        let ours_alone = c.nums.iter().any(|n| {
+            self.name.nums.contains(n) && !self.siblings.iter().any(|(_, nums)| nums.contains(n))
+        });
+        if ours_alone {
+            conf
+        } else {
+            Confidence::Low
         }
     }
 
@@ -576,6 +612,11 @@ impl Matcher {
     /// publisher's folder, which makes short product names trustworthy.
     pub fn match_name(&self, candidate: &str, in_publisher: bool) -> Option<Confidence> {
         let c = name_key(candidate, NAME_STOP);
+        self.match_key(&c, in_publisher)
+            .map(|conf| self.cap_for_siblings(&c, conf))
+    }
+
+    fn match_key(&self, c: &NameKey, in_publisher: bool) -> Option<Confidence> {
         if c.full.is_empty() || self.name.full.is_empty() {
             return None;
         }
@@ -594,10 +635,13 @@ impl Matcher {
                 && !self.name_without_publisher.is_empty()
                 && c.core == self.name_without_publisher);
         if exact {
-            return Some(if trusted {
-                Confidence::High
-            } else {
+            return Some(if !trusted {
                 Confidence::Low
+            } else if c.marks != self.name.marks {
+                // "Notepad" is not quite "Notepad++": show it, but do not tick it.
+                Confidence::Medium
+            } else {
+                Confidence::High
             });
         }
         if !trusted || !nums_ok || c.core.is_empty() || self.name.core.is_empty() {
@@ -1062,5 +1106,59 @@ mod tests {
         assert!(Depth::Moderate.includes(Confidence::Medium));
         assert!(!Depth::Moderate.includes(Confidence::Low));
         assert!(Depth::Deep.includes(Confidence::Low));
+    }
+
+    #[test]
+    fn another_installed_version_makes_shared_names_unsure() {
+        // Removing one version while another stays: "Runner" folders are shared.
+        let m = matcher(
+            "Runner 3.11.4 (64-bit)",
+            "Runner Foundation",
+            None,
+            &[("Runner 3.12.5 (64-bit)", "Runner Foundation", "C:\\R312")],
+        );
+        assert_eq!(m.sibling(), Some("Runner 3.12.5 (64-bit)"));
+        assert_eq!(m.match_name("Runner", false), Some(Confidence::Low));
+        assert_eq!(m.match_name("Runner", true), Some(Confidence::Low));
+        // A number both versions share proves nothing; one that is only ours does.
+        assert_eq!(m.match_name("Runner 3", false), Some(Confidence::Low));
+        assert_eq!(m.match_name("Runner 3.11", false), Some(Confidence::High));
+        // The other version's own folder is never ours.
+        assert_eq!(m.match_name("Runner 3.12", false), None);
+
+        // The 32-bit twin of the same program counts as well.
+        let twin = matcher(
+            "Photo Studio (x64)",
+            "Northwind",
+            None,
+            &[("Photo Studio (x86)", "Northwind", "C:\\PS32")],
+        );
+        assert!(twin.sibling().is_some());
+        assert_eq!(
+            twin.match_name("Photo Studio", false),
+            Some(Confidence::Low)
+        );
+
+        // No sibling: nothing changes.
+        let alone = matcher("Runner 3.11.4 (64-bit)", "Runner Foundation", None, &[]);
+        assert_eq!(alone.sibling(), None);
+        assert_eq!(alone.match_name("Runner", false), Some(Confidence::High));
+    }
+
+    #[test]
+    fn symbols_in_a_name_are_part_of_its_identity() {
+        let m = matcher("Textpad++", "", None, &[]);
+        assert_eq!(m.match_name("Textpad++", false), Some(Confidence::High));
+        // Same letters, different product: shown as Likely, never pre-ticked.
+        assert_eq!(m.match_name("Textpad", false), Some(Confidence::Medium));
+        let sharp = matcher("Compose#", "", None, &[]);
+        assert_eq!(sharp.match_name("Compose", false), Some(Confidence::Medium));
+        assert_eq!(sharp.match_name("compose#", false), Some(Confidence::High));
+        // And the other way round.
+        let plain = matcher("Textpad", "", None, &[]);
+        assert_eq!(
+            plain.match_name("Textpad++", false),
+            Some(Confidence::Medium)
+        );
     }
 }

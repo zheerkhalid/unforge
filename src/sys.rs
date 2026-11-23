@@ -12,9 +12,16 @@ use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVAT
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+};
 use windows::Win32::UI::Shell::{
     SHFileOperationW, SHLoadIndirectString, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
@@ -53,6 +60,114 @@ pub fn is_elevated() -> bool {
         let _ = CloseHandle(token);
         ok && elevation.TokenIsElevated != 0
     }
+}
+
+/// A running program whose file lives inside a given folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Running {
+    pub pid: u32,
+    /// File name, e.g. `app.exe`.
+    pub name: String,
+    pub path: String,
+}
+
+/// Full path of a running process's program file.
+fn process_path(pid: u32) -> Option<String> {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        ok.then(|| String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]))
+    }
+}
+
+/// The programs that are running right now from inside `dir` (never UnForge
+/// itself). Processes that cannot be looked at (other users', protected ones)
+/// are skipped.
+pub fn running_in(dir: &str) -> Vec<Running> {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        return Vec::new();
+    }
+    let me = std::process::id();
+    let mut pids: Vec<u32> = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        let mut e = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut e).is_ok() {
+            loop {
+                pids.push(e.th32ProcessID);
+                if Process32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    let mut out: Vec<Running> = Vec::new();
+    for pid in pids {
+        if pid == 0 || pid == me {
+            continue;
+        }
+        let Some(path) = process_path(pid) else {
+            continue;
+        };
+        if crate::util::path_within(&path, dir) {
+            let name = Path::new(&path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone());
+            out.push(Running { pid, name, path });
+        }
+    }
+    out.sort_by_key(|a| (a.name.to_lowercase(), a.pid));
+    out
+}
+
+/// Ends the listed programs. Each one is checked again first: it is only
+/// ended if its file is still inside `dir` (a process id can be reused).
+/// Returns how many were ended.
+pub fn close_running(dir: &str, list: &[Running]) -> usize {
+    if guard_write().is_err() || dir.trim().is_empty() {
+        return 0;
+    }
+    let me = std::process::id();
+    let mut closed = 0;
+    for r in list {
+        if r.pid == 0 || r.pid == me {
+            continue;
+        }
+        match process_path(r.pid) {
+            Some(path) if crate::util::path_within(&path, dir) => {}
+            _ => continue,
+        }
+        unsafe {
+            let Ok(handle) = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, r.pid)
+            else {
+                continue;
+            };
+            if TerminateProcess(handle, 1).is_ok() {
+                // Give Windows a moment to release the program's files.
+                let _ = WaitForSingleObject(handle, 3000);
+                closed += 1;
+            }
+            let _ = CloseHandle(handle);
+        }
+    }
+    closed
 }
 
 fn shell_execute(verb: &str, file: &str, params: &str) -> Result<(), String> {
@@ -335,6 +450,49 @@ mod tests {
     #[test]
     fn powershell_quoting() {
         assert_eq!(ps_quote("it's"), "'it''s'");
+    }
+
+    #[test]
+    fn running_programs_are_found_by_folder_and_closed() {
+        // A copy of cmd.exe in a throwaway folder, kept alive by an open pipe.
+        let dir = std::env::temp_dir().join(format!("unforge-running-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let exe = dir.join("unforge-test-child.exe");
+        std::fs::copy(Path::new(&system).join("System32\\cmd.exe"), &exe).unwrap();
+        let mut child = Command::new(&exe)
+            .arg("/k")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let dir_str = dir.to_string_lossy().into_owned();
+
+        let found = running_in(&dir_str);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].pid, child.id());
+        assert_eq!(found[0].name.to_lowercase(), "unforge-test-child.exe");
+        // Nothing runs from an empty folder, and an empty path matches nothing.
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(running_in(&empty.to_string_lossy()).is_empty());
+        assert!(running_in("").is_empty());
+        assert!(running_in("  ").is_empty());
+
+        // A process outside the folder is never ended, whatever the list says.
+        assert_eq!(close_running(&empty.to_string_lossy(), &found), 0);
+        assert_eq!(running_in(&dir_str).len(), 1);
+        assert_eq!(close_running("", &found), 0);
+
+        assert_eq!(close_running(&dir_str, &found), 1);
+        let _ = child.wait();
+        assert!(running_in(&dir_str).is_empty());
+        // Already gone: nothing to do.
+        assert_eq!(close_running(&dir_str, &found), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

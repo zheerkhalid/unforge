@@ -271,6 +271,9 @@ impl Icon {
     pub const ERROR: Icon = Icon("\u{EA39}");
     pub const FORCE: Icon = Icon("\u{E945}");
     pub const UNDO: Icon = Icon("\u{E7A7}");
+    pub const PUZZLE: Icon = Icon("\u{EA86}");
+    pub const CHANGES: Icon = Icon("\u{E8AB}");
+    pub const COPY: Icon = Icon("\u{E8C8}");
 
     /// The glyph, or an empty string when the icon font is unavailable.
     pub fn glyph(self) -> &'static str {

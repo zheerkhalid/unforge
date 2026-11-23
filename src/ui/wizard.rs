@@ -75,6 +75,9 @@ pub struct Wizard {
     pub cancel: Arc<AtomicBool>,
     pub stop_wait: Arc<AtomicBool>,
     pub simulated: bool,
+    /// Programs that are running right now from an install folder:
+    /// `(install folder, program)`.
+    pub running: Vec<(String, sys::Running)>,
 }
 
 enum Act {
@@ -88,6 +91,9 @@ enum Act {
     Rescan,
     AskDelete,
     OpenBackup,
+    CloseRunning,
+    CheckRunning,
+    OpenLeftover(usize),
 }
 
 impl Wizard {
@@ -120,6 +126,77 @@ impl Wizard {
             cancel: Arc::new(AtomicBool::new(false)),
             stop_wait: Arc::new(AtomicBool::new(false)),
             simulated: false,
+            running: Vec::new(),
+        }
+    }
+
+    /// The install folders of what is being removed, as far as they may be
+    /// treated as the program's own (never a shared or system folder, never a
+    /// folder that also holds a program that stays).
+    fn own_folders(&self, guard: &Guard) -> Vec<String> {
+        let mut dirs: Vec<String> = Vec::new();
+        let raw = self
+            .items
+            .iter()
+            .map(|p| sys::expand_env(&p.install_location))
+            .chain(
+                self.folder_target
+                    .iter()
+                    .map(|t| t.install_location.clone()),
+            );
+        for dir in raw {
+            if let Some(dir) = guard.usable_install_dir(&dir) {
+                if !dirs.iter().any(|d| d.eq_ignore_ascii_case(&dir)) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        dirs
+    }
+
+    /// Looks for programs that are running from the install folders.
+    pub fn check_running(&mut self, guard: &Guard) {
+        self.running.clear();
+        for dir in self.own_folders(guard) {
+            for r in sys::running_in(&dir) {
+                if !self.running.iter().any(|(_, x)| x.pid == r.pid) {
+                    self.running.push((dir.clone(), r));
+                }
+            }
+        }
+    }
+
+    /// Demo mode: pretend the program is open.
+    pub fn demo_running(&mut self) {
+        self.running = ["PhotoStudio.exe", "PhotoStudioHelper.exe"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let dir = "C:\\Program Files\\Photo Studio".to_string();
+                let running = sys::Running {
+                    pid: 4000 + i as u32,
+                    name: name.to_string(),
+                    path: format!("{dir}\\{name}"),
+                };
+                (dir, running)
+            })
+            .collect();
+    }
+
+    /// "A.exe and B.exe are", "A.exe is", "A.exe, B.exe and 3 more are".
+    fn running_names(&self) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        for (_, r) in &self.running {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&r.name)) {
+                names.push(&r.name);
+            }
+        }
+        match names.len() {
+            0 => String::new(),
+            1 => format!("{} is", names[0]),
+            2 => format!("{} and {} are", names[0], names[1]),
+            n if n <= 4 => format!("{} and {} are", names[..n - 1].join(", "), names[n - 1]),
+            n => format!("{} and {} more are", names[..3].join(", "), n - 3),
         }
     }
 
@@ -256,6 +333,57 @@ fn group_icon(g: Group) -> Icon {
 }
 
 impl App {
+    /// The denylist plus the folders of the programs that stay installed.
+    fn wizard_guard(&self, w: &Wizard) -> Guard {
+        let removing: HashSet<String> = w.items.iter().map(|p| p.id.clone()).collect();
+        Guard::new(
+            self.env.rules.clone(),
+            scan::others_from(&self.programs, &removing)
+                .into_iter()
+                .map(|o| o.install_dir),
+        )
+    }
+
+    /// Notes which programs are running from the install folders (shown on
+    /// the Prepare step).
+    pub(super) fn wizard_check_running(&self, w: &mut Wizard) {
+        if self.demo {
+            return;
+        }
+        let guard = self.wizard_guard(w);
+        w.check_running(&guard);
+    }
+
+    /// Ends the programs found by [`Self::wizard_check_running`], then looks again.
+    fn wizard_close_running(&mut self) {
+        let Some(mut w) = self.wizard.take() else {
+            return;
+        };
+        if self.demo {
+            w.running.clear();
+            self.toast("Demo mode: nothing was really closed.", false);
+        } else {
+            let wanted = w.running.len();
+            let mut closed = 0;
+            for (dir, r) in &w.running {
+                closed += sys::close_running(dir, std::slice::from_ref(r));
+            }
+            self.wizard_check_running(&mut w);
+            if w.running.is_empty() {
+                self.toast(format!("Closed {closed} running programs."), false);
+            } else {
+                self.toast(
+                    format!(
+                        "{} of {wanted} could not be closed. Close them yourself, or run UnForge as administrator.",
+                        w.running.len()
+                    ),
+                    true,
+                );
+            }
+        }
+        self.wizard = Some(w);
+    }
+
     pub(super) fn close_wizard(&mut self, ctx: &egui::Context) {
         if let Some(w) = self.wizard.take() {
             w.cancel.store(true, Ordering::SeqCst);
@@ -505,7 +633,7 @@ impl App {
         }
     }
 
-    fn wizard_ask_delete(&mut self) {
+    pub(super) fn wizard_ask_delete(&mut self) {
         let Some(w) = self.wizard.as_ref() else {
             return;
         };
@@ -596,6 +724,47 @@ impl App {
                 }
             }
             Act::AskDelete => self.wizard_ask_delete(),
+            Act::CloseRunning => self.wizard_close_running(),
+            Act::CheckRunning => {
+                if let Some(mut w) = self.wizard.take() {
+                    self.wizard_check_running(&mut w);
+                    if w.running.is_empty() && !self.demo {
+                        self.toast("Nothing is running from the install folder.", false);
+                    }
+                    self.wizard = Some(w);
+                }
+            }
+            Act::OpenLeftover(i) => {
+                let item = self
+                    .wizard
+                    .as_ref()
+                    .and_then(|w| w.leftovers.get(i).cloned());
+                if let Some(l) = item {
+                    if self.demo {
+                        self.toast("Demo mode: nothing is opened.", false);
+                    } else {
+                        let result = match &l.action {
+                            Action::Path(path) => {
+                                let folder = if l.is_dir {
+                                    path.clone()
+                                } else {
+                                    path.parent()
+                                        .map(|d| d.to_path_buf())
+                                        .unwrap_or_else(|| path.clone())
+                                };
+                                sys::open_path(&folder.to_string_lossy())
+                            }
+                            Action::Key(key) | Action::Value(key, _) => {
+                                sys::open_regedit(&key.display())
+                            }
+                            Action::Service(_) | Action::Task(_) => Ok(()),
+                        };
+                        if let Err(e) = result {
+                            self.toast(e, true);
+                        }
+                    }
+                }
+            }
             Act::OpenBackup => {
                 let dir = self
                     .wizard
@@ -626,7 +795,7 @@ impl App {
                 (true, _) => format!("Forced uninstall: {}", w.label()),
                 (false, _) => format!("Uninstall {}", w.label()),
             };
-            ui.add(egui::Label::new(RichText::new(title).font(semibold(22.0))).truncate());
+            super::bidi::label(ui, &title, 22.0, true, p.text);
         });
         ui.add_space(2.0);
         stepper(ui, &p, w);
@@ -725,7 +894,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&prog.name).font(semibold(15.0)));
+                                super::bidi::label(ui, &prog.name, 15.0, true, p.text);
                                 ui.label(RichText::new(&prog.version).color(p.muted));
                                 if prog.is_system {
                                     widgets::badge(ui, "System component", p.warn);
@@ -755,6 +924,40 @@ impl App {
                     );
                 }
             });
+
+            // Still running: the commonest reason an uninstall or a delete fails.
+            if !w.running.is_empty() {
+                widgets::card(ui, |ui| {
+                    ui.label(
+                        RichText::new(Icon::WARNING.with("Still running"))
+                            .font(semibold(15.0))
+                            .color(p.warn),
+                    );
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(format!(
+                            "{} running from the install folder. The uninstaller can fail while the program is open, and files that are in use cannot be deleted.",
+                            w.running_names()
+                        ))
+                        .wrap(),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if widgets::ghost_button(ui, &Icon::CLOSE.with("Close them now"))
+                            .on_hover_text("Ends these programs at once, without asking them. Save your work in them first.")
+                            .clicked()
+                        {
+                            act = Act::CloseRunning;
+                        }
+                        if widgets::ghost_button(ui, &Icon::REFRESH.with("Check again"))
+                            .on_hover_text("Closed the program yourself? Look again.")
+                            .clicked()
+                        {
+                            act = Act::CheckRunning;
+                        }
+                    });
+                });
+            }
 
             // Options
             widgets::card(ui, |ui| {
@@ -1431,6 +1634,42 @@ fn draw_review(ui: &mut Ui, w: &mut Wizard, demo: bool) -> Act {
                                 } else {
                                     l.reason.clone()
                                 };
+                                let (open_label, copy_label) = match (&l.action, l.is_dir) {
+                                    (Action::Path(_), true) => {
+                                        (Some("Open the folder"), "Copy path")
+                                    }
+                                    (Action::Path(_), false) => {
+                                        (Some("Show in its folder"), "Copy path")
+                                    }
+                                    (Action::Key(_) | Action::Value(..), _) => {
+                                        (Some("Open in Registry Editor"), "Copy registry path")
+                                    }
+                                    (Action::Service(_) | Action::Task(_), _) => {
+                                        (None, "Copy name")
+                                    }
+                                };
+                                let copy_text = match &l.action {
+                                    Action::Path(path) => path.to_string_lossy().into_owned(),
+                                    Action::Key(key) | Action::Value(key, _) => key.display(),
+                                    Action::Service(name) | Action::Task(name) => name.clone(),
+                                };
+                                let mut open = false;
+                                resp.context_menu(|ui| {
+                                    ui.set_min_width(210.0);
+                                    if let Some(label) = open_label {
+                                        if ui.button(label).clicked() {
+                                            open = true;
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    if ui.button(Icon::COPY.with(copy_label)).clicked() {
+                                        ui.ctx().copy_text(copy_text.clone());
+                                        ui.close_menu();
+                                    }
+                                });
+                                if open {
+                                    act = Act::OpenLeftover(*i);
+                                }
                                 if resp.clone().on_hover_text(tip).clicked() {
                                     w.checked[*i] = !w.checked[*i];
                                 }

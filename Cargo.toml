@@ -1,6 +1,6 @@
 [package]
 name = "unforge"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "A modern, thorough uninstaller for Windows: removes programs and everything they leave behind"
 authors = ["Zheer Khalid (https://zheer.dev)"]

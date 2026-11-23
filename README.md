@@ -13,7 +13,7 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
   <img alt="Platform" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows11&logoColor=white" />
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-B7410E?style=for-the-badge&logo=rust&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-10C98F?style=for-the-badge" />
-  <img alt="EXE size" src="https://img.shields.io/badge/EXE-4.6%20MB-086FA8?style=for-the-badge" />
+  <img alt="EXE size" src="https://img.shields.io/badge/EXE-4.9%20MB-086FA8?style=for-the-badge" />
 </p>
 
 <p>
@@ -21,7 +21,7 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square&logo=shield&logoColor=white" />
   <img alt="Registry backup" src="https://img.shields.io/badge/registry-backed%20up%20first-086FA8?style=flat-square" />
   <img alt="Recycle Bin" src="https://img.shields.io/badge/deletes%20to-Recycle%20Bin-086FA8?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-75%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-116%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -30,6 +30,7 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 [**Download**](#-download) ·
 [**Safety**](#%EF%B8%8F-how-unforge-stays-safe) ·
 [**Build**](#%EF%B8%8F-build-from-source) ·
+[**Changelog**](CHANGELOG.md) ·
 [**Developer**](#-developer)
 
 <img src="docs/screenshots/programs.png" alt="UnForge programs list" width="900" />
@@ -49,7 +50,9 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 - Instant search, sortable columns, real icons
 - Filters: Large, Recently installed, Installed long ago, Store apps, System components
 - Details panel: install folder, uninstall command, registry key
-- Export the list to **CSV** or **HTML**
+- Right-click any program: uninstall, open its folder or registry key, copy its details
+- Arrow keys, Space and Enter work in the list
+- Export the list to **CSV**, **HTML** or **JSON**
 
 </td>
 <td width="50%" valign="top">
@@ -57,6 +60,7 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 ### 🧭 A guided uninstall
 - Five clear steps: **Prepare → Uninstall → Scan → Review → Finish**
 - Optional System Restore point
+- Warns when the program is **still running** and can close it for you
 - Runs the program's own uninstaller, quietly when it supports that
 - Scans for leftovers at three depths: **Safe**, **Moderate**, **Deep**
 - A summary of what was removed and how much space you got back
@@ -68,10 +72,11 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 
 ### 🔍 Leftover scan
 - Files and folders in Program Files, ProgramData and AppData
-- Start Menu and desktop shortcuts
+- Start Menu and desktop shortcuts, taskbar and Quick Launch pins
 - Registry keys and values, Run entries, App Paths, file-type entries
 - Services and scheduled tasks that point into the install folder
 - Every item is labelled **Safe**, **Likely** or **Unsure**; only Safe items are ticked for you
+- Right-click a leftover to open its folder or registry key before you decide
 
 </td>
 <td valign="top">
@@ -80,6 +85,8 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 - **Batch uninstall**: several programs, one combined review
 - **Forced uninstall** for programs with a broken or missing uninstaller
 - **Startup manager**: enable, disable or delete startup entries
+- **Browser extensions**: every add-on in Chrome, Edge, Brave, Vivaldi, Opera and Firefox, per profile
+- **Changes**: what was installed, updated or removed since UnForge was last opened
 - **Broken entries**: clean up programs that are listed but no longer there
 - **History**: every uninstall is logged, with one-click registry restore
 
@@ -102,6 +109,13 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 <td width="50%" align="center"><b>Store apps</b><br><img src="docs/screenshots/store-apps.png" alt="Store apps" /></td>
 </tr>
 <tr>
+<td width="50%" align="center"><b>Browser extensions</b><br><img src="docs/screenshots/extensions.png" alt="Browser extensions" /></td>
+<td width="50%" align="center"><b>Changes since last time</b><br><img src="docs/screenshots/changes.png" alt="Changes" /></td>
+</tr>
+<tr>
+<td colspan="2" align="center"><b>A warning when the program is still open</b><br><img src="docs/screenshots/still-running.png" alt="Still running warning" /></td>
+</tr>
+<tr>
 <td width="50%" align="center"><b>Broken entries</b><br><img src="docs/screenshots/broken-entries.png" alt="Broken entries" /></td>
 <td width="50%" align="center"><b>History and backups</b><br><img src="docs/screenshots/history.png" alt="History" /></td>
 </tr>
@@ -121,14 +135,18 @@ Get it from the [**latest release**](https://github.com/zheerkhalid/unforge/rele
 |---|---|
 | `UnForge-Setup.exe` | Installer with Start Menu and desktop shortcuts and an uninstaller |
 | `UnForge-x.y.z-portable-x64.zip` | Portable: unzip and run, nothing is installed |
-| `UnForge.exe` | The bare 4.6 MB EXE |
+| `UnForge.exe` | The bare 4.9 MB EXE |
 
 Windows asks for administrator rights when you start it. UnForge needs them to remove files in Program Files and system-wide registry entries. Without them it still works for per-user programs, and the header shows a **Restart as administrator** button.
 
 | Key | Action |
 |---|---|
 | `Ctrl+F` | Search |
-| `Del` | Uninstall the selected program(s) |
+| `↑` `↓` `PgUp` `PgDn` `Home` `End` | Move through the list |
+| `Space` | Tick or untick the highlighted program |
+| `Ctrl+A` | Tick every program that is shown |
+| `Enter` or `Del` | Uninstall the selected program(s) |
+| Right-click | More actions for a program or a leftover |
 | `F5` | Refresh the list |
 | `Esc` | Close the current panel |
 
@@ -141,10 +159,14 @@ Deleting the wrong folder is the worst thing an uninstaller can do, so the desig
 - **Registry backup.** Every key is exported to `%LOCALAPPDATA%\UnForge\backups` before it is removed, and **History** can restore it.
 - **Recycle Bin by default.** Files go to the Recycle Bin unless you choose permanent deletion.
 - **Token matching, not guessing.** Leftovers are matched on the program name and publisher, with the install folder as the strongest signal.
+- **Other versions are respected.** When another version or edition of the same program stays installed, folders and keys that carry only the shared name are never ticked for you.
 
 Good to know:
 
-- Files locked by a running program are reported as failed; there is no delete-on-restart yet.
+- UnForge warns when the program is still open and can close it. Files that are locked by something else are reported as failed; there is no delete-on-restart yet.
+- **Close them now** ends a program at once, without asking it: save your work in it first.
+- Browser extensions are listed, not removed: remove them in the browser, so that it does not put them back.
+- The Changes tab compares the program list between two starts of UnForge. It does not watch installers while they run.
 - For Store apps, the leftover scan covers the app's own data folder.
 - As with any uninstaller, look through **Likely** and **Unsure** items before ticking them.
 
@@ -160,6 +182,8 @@ cargo build --release
 cargo test
 ```
 
+What changed in each version is in the [changelog](CHANGELOG.md).
+
 Useful switches:
 
 | Command | What it does |
@@ -173,6 +197,8 @@ Useful switches:
 src/
   lib.rs / main.rs   library with a thin binary
   matcher.rs         leftover matching and the denylist (pure, unit-tested)
+  extensions.rs      browser-extension listing (read-only)
+  snapshot.rs        the installed-list snapshots behind the Changes tab
   …                  registry reading, uninstall runner, scanner, startup manager,
                      history and backups, export, settings, and the egui interface
 tests/selftest.rs    the fake-program end-to-end test
