@@ -3,6 +3,13 @@
 All notable changes to UnForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.1.1] - 2026-12-19
+
+### Changed
+
+- Updated dependencies: security fixes (serde_json, url) and replacements for yanked crates (serde, serde_derive, serde_core, pin-project-lite, owned_ttf_parser).
+- `scripts\package.ps1` builds with `--locked`, so the published files match `Cargo.lock`.
+
 ## [1.1.0] - 2026-11-24
 
 ### Added
