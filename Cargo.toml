@@ -1,6 +1,6 @@
 [package]
 name = "unforge"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 description = "A modern, thorough uninstaller for Windows: removes programs and everything they leave behind"
 authors = ["Zheer Khalid (https://zheer.dev)"]
@@ -33,6 +33,7 @@ rfd = { version = "0.15", default-features = false }
 version = "0.58"
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
@@ -40,6 +41,7 @@ features = [
     "Win32_System_Environment",
     "Win32_System_JobObjects",
     "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",

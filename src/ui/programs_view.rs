@@ -1,11 +1,11 @@
 //! The Programs and Store apps tabs: searchable, sortable list with a details panel.
 
-use super::app::{App, Filter, SortCol, Tab};
+use super::app::{App, Filter, Msg, SortCol, Tab};
 use super::theme::{pal, regular, semibold, Icon};
 use super::widgets;
 use super::wizard::Wizard;
 use crate::model::Program;
-use crate::parse::{plan_uninstall, quiet_kind, QuietKind};
+use crate::parse::{plan_modify, plan_uninstall, quiet_kind, QuietKind};
 use crate::scan::ScanTarget;
 use crate::util::{fmt_size, Date};
 use crate::{export, sys};
@@ -24,6 +24,7 @@ const OLD_DAYS: i64 = 730;
 enum RowMenu {
     Uninstall,
     Forced,
+    Modify,
     Toggle,
     OpenFolder,
     OpenRegistry,
@@ -713,6 +714,9 @@ impl App {
                             if !prog.is_store() {
                                 item(ui, Icon::FORCE, "Forced uninstall", RowMenu::Forced);
                             }
+                            if plan_modify(prog).is_some() {
+                                item(ui, Icon::SETTINGS, "Change or repair…", RowMenu::Modify);
+                            }
                             let tick = if is_checked {
                                 "Remove from the selection"
                             } else {
@@ -973,6 +977,28 @@ impl App {
         }
     }
 
+    /// Opens the program's own setup window, where it can be changed or repaired.
+    fn modify_program(&mut self, ctx: &egui::Context, prog: &Program) {
+        if self.demo {
+            self.toast("Demo mode: nothing is started.", false);
+            return;
+        }
+        let Some(launch) = plan_modify(prog) else {
+            return;
+        };
+        self.toast(format!("Opening the setup of {}…", prog.name), false);
+        let (tx, c, name) = (self.tx.clone(), ctx.clone(), prog.name.clone());
+        std::thread::spawn(move || {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let msg = match crate::runner::run_and_wait(&launch.exe, &launch.args, &stop) {
+                Ok(_) => Msg::Reload,
+                Err(e) => Msg::Toast(format!("The setup of {name} did not open: {e}"), true),
+            };
+            let _ = tx.send(msg);
+            c.request_repaint();
+        });
+    }
+
     fn open_install_folder(&mut self, prog: &Program) {
         let location = sys::expand_env(&prog.install_location);
         if self.demo {
@@ -1017,6 +1043,7 @@ impl App {
                 self.checked.clear();
                 self.start_wizard(&[prog.id], true);
             }
+            RowMenu::Modify => self.modify_program(ctx, &prog),
             RowMenu::Toggle => {
                 if !self.checked.remove(&prog.id) {
                     self.checked.insert(prog.id);
@@ -1242,6 +1269,14 @@ impl App {
                 .clicked()
                 {
                     self.open_install_folder(&prog);
+                }
+                if plan_modify(&prog).is_some()
+                    && widgets::ghost_button(ui, &Icon::SETTINGS.with("Change or repair…"))
+                        .on_hover_text("Opens the program's own setup, where you can add or remove parts or repair it.")
+                        .clicked()
+                {
+                    let ctx = ui.ctx().clone();
+                    self.modify_program(&ctx, &prog);
                 }
                 if !prog.is_store()
                     && !prog.reg_keys.is_empty()

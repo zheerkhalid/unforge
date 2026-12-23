@@ -6,8 +6,9 @@ use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -16,6 +17,10 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::System::RestartManager::{
+    RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
+    RM_PROCESS_INFO,
+};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
@@ -24,7 +29,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::{
     SHFileOperationW, SHLoadIndirectString, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+    FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -168,6 +173,86 @@ pub fn close_running(dir: &str, list: &[Running]) -> usize {
         }
     }
     closed
+}
+
+/// The files Windows is asked about when looking for who uses a folder.
+fn files_below(path: &Path, max: usize) -> Vec<std::path::PathBuf> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if meta.is_file() {
+        return vec![path.to_path_buf()];
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if out.len() >= max {
+                return out;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else {
+                out.push(e.path());
+            }
+        }
+    }
+    out
+}
+
+/// The programs that have a file open in `path` (a file or a folder), by the
+/// name Windows shows for them. Only asks; nothing is closed or restarted.
+pub fn used_by(path: &Path) -> Vec<String> {
+    let files = files_below(path, 2000);
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let wides: Vec<Vec<u16>> = files.iter().map(|f| wide(&f.to_string_lossy())).collect();
+    let names: Vec<PCWSTR> = wides.iter().map(|w| PCWSTR(w.as_ptr())).collect();
+    let mut out: Vec<String> = Vec::new();
+    unsafe {
+        let mut session = 0u32;
+        let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
+        if RmStartSession(&mut session, 0, PWSTR(key.as_mut_ptr())).is_err() {
+            return out;
+        }
+        if RmRegisterResources(session, Some(&names), None, None).is_ok() {
+            let mut list = vec![RM_PROCESS_INFO::default(); 16];
+            // The list can grow between two calls: try a few times.
+            for _ in 0..4 {
+                let (mut needed, mut count, mut reasons) = (0u32, list.len() as u32, 0u32);
+                let r = RmGetList(
+                    session,
+                    &mut needed,
+                    &mut count,
+                    Some(list.as_mut_ptr()),
+                    &mut reasons,
+                );
+                if r.0 == 234 {
+                    list.resize(needed as usize + 4, RM_PROCESS_INFO::default());
+                    continue;
+                }
+                if r.is_ok() {
+                    for info in &list[..count as usize] {
+                        let name = from_wide(&info.strAppName);
+                        if !name.is_empty() && !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        let _ = RmEndSession(session);
+    }
+    out
 }
 
 fn shell_execute(verb: &str, file: &str, params: &str) -> Result<(), String> {
@@ -343,7 +428,13 @@ pub fn recycle(path: &Path) -> Result<(), String> {
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
+        // Some things do not fit in the Recycle Bin. Windows then asks before it
+        // deletes them for good, instead of doing it without a word.
+        fFlags: (FOF_ALLOWUNDO.0
+            | FOF_NOCONFIRMATION.0
+            | FOF_SILENT.0
+            | FOF_NOERRORUI.0
+            | FOF_WANTNUKEWARNING.0) as u16,
         ..Default::default()
     };
     let code = unsafe { SHFileOperationW(&mut op) };
@@ -351,7 +442,7 @@ pub fn recycle(path: &Path) -> Result<(), String> {
         return Err(format!("The Recycle Bin refused it (code {code:#x})."));
     }
     if op.fAnyOperationsAborted.as_bool() {
-        return Err("The operation was cancelled.".into());
+        return Err("Kept: it was not moved to the Recycle Bin (it may not fit in there).".into());
     }
     Ok(())
 }
@@ -397,17 +488,66 @@ impl Output {
     }
 }
 
+/// Full path of a tool that is only given by name (`msiexec.exe`, `sc.exe`).
+///
+/// Windows would look in UnForge's own folder first, and UnForge runs as
+/// administrator: a file of that name in the Downloads folder must not win.
+pub fn system_tool(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() || name.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let file = if Path::new(name).extension().is_some() {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    };
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+    let root = Path::new(&root);
+    let mut dirs = vec![
+        root.join("System32"),
+        root.join("System32\\WindowsPowerShell\\v1.0"),
+        root.join("SysWOW64"),
+        root.to_path_buf(),
+    ];
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path).filter(|p| p.is_absolute()));
+    }
+    dirs.iter()
+        .map(|d| d.join(&file))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Console tools answer in UTF-8 or in the console's old code page.
+fn console_text(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    unsafe {
+        let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+        let n = MultiByteToWideChar(CP_OEMCP, flags, bytes, None);
+        let mut buf = vec![0u16; n.max(0) as usize];
+        let n = MultiByteToWideChar(CP_OEMCP, flags, bytes, Some(&mut buf));
+        if n <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
+
 /// Runs a console tool without showing a window and collects its output.
 pub fn run_hidden(program: &str, args: &[String]) -> Result<Output, String> {
-    let out = Command::new(program)
+    let exe = system_tool(program).ok_or_else(|| format!("Windows has no {program}."))?;
+    let out = Command::new(exe)
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Could not start {program}: {e}"))?;
     Ok(Output {
         code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        stdout: console_text(&out.stdout),
+        stderr: console_text(&out.stderr),
     })
 }
 
@@ -445,6 +585,47 @@ mod tests {
         assert!(!w.contains('%'), "{w}");
         assert!(w.to_lowercase().ends_with("\\system32"));
         assert_eq!(expand_env("%UNFORGE_NOT_A_VAR%"), "%UNFORGE_NOT_A_VAR%");
+    }
+
+    #[test]
+    fn tools_come_from_the_windows_folder() {
+        for tool in [
+            "msiexec.exe",
+            "sc.exe",
+            "schtasks.exe",
+            "reg.exe",
+            "cmd",
+            "powershell.exe",
+        ] {
+            let full = system_tool(tool).expect(tool).to_lowercase();
+            assert!(full.contains("\\system32\\"), "{full}");
+        }
+        assert_eq!(system_tool("unforge-no-such-tool.exe"), None);
+        assert_eq!(system_tool("C:\\x\\sc.exe"), None);
+    }
+
+    #[test]
+    fn console_output_that_is_not_utf8_keeps_its_letters() {
+        assert_eq!(console_text("Größe".as_bytes()), "Größe");
+        let text = console_text(b"a\x81b");
+        assert!(text.starts_with('a') && text.ends_with('b'), "{text}");
+        assert!(!text.contains('\u{fffd}'), "{text}");
+    }
+
+    #[test]
+    fn programs_that_hold_a_file_open_are_named() {
+        let dir = std::env::temp_dir().join(format!("unforge-usedby-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("sub\\open.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(used_by(&dir).is_empty());
+        let held = std::fs::File::open(&file).unwrap();
+        assert_eq!(used_by(&dir).len(), 1);
+        assert_eq!(used_by(&file).len(), 1);
+        drop(held);
+        assert!(used_by(&dir).is_empty());
+        assert!(used_by(&dir.join("missing")).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

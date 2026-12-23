@@ -199,8 +199,7 @@ pub fn dry_run(env: &Env, name: &str, depth: Depth) -> Result<Vec<String>, Strin
             }
         },
     };
-    let removing: std::collections::HashSet<String> = [program.id.clone()].into_iter().collect();
-    let others = scan::others_from(&list, &removing);
+    let others = scan::others_from(&list, std::slice::from_ref(program));
     let cancel = AtomicBool::new(false);
     let found = scan_all(
         env,

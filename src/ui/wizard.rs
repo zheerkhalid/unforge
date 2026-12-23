@@ -13,7 +13,7 @@ use crate::remove::{self, Outcome, Summary};
 use crate::scan::{self, Action, Group, Leftover, ScanTarget};
 use crate::settings::Settings;
 use crate::util::fmt_size;
-use crate::{demo, sys};
+use crate::{demo, programs, sys};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense,
     Stroke, Ui,
@@ -40,7 +40,8 @@ pub enum WizMsg {
     ProgramStart(usize),
     Report(UninstallReport),
     UninstallsDone(Option<BackupSet>),
-    ScanDone(Vec<Leftover>),
+    /// What was found, and the programs that stay (the delete check uses them).
+    ScanDone(Vec<Leftover>, Vec<Other>),
     ScanCancelled,
     RemoveProgress(usize, usize, String),
     RemoveDone(Summary, Option<BackupSet>),
@@ -72,6 +73,8 @@ pub struct Wizard {
     pub summary: Option<Summary>,
     pub backup: Option<BackupSet>,
     pub others: Vec<Other>,
+    /// What was already removed when the rest is tried again.
+    pub earlier: Option<Summary>,
     pub cancel: Arc<AtomicBool>,
     pub stop_wait: Arc<AtomicBool>,
     pub simulated: bool,
@@ -91,6 +94,7 @@ enum Act {
     Rescan,
     AskDelete,
     OpenBackup,
+    RetryFailed,
     CloseRunning,
     CheckRunning,
     OpenLeftover(usize),
@@ -123,6 +127,7 @@ impl Wizard {
             summary: None,
             backup: None,
             others: Vec::new(),
+            earlier: None,
             cancel: Arc::new(AtomicBool::new(false)),
             stop_wait: Arc::new(AtomicBool::new(false)),
             simulated: false,
@@ -254,6 +259,22 @@ impl Wizard {
             .collect()
     }
 
+    /// Ticks exactly what was chosen but not removed, for another try.
+    fn keep_only_unfinished(&mut self) {
+        let Some(mut done) = self.summary.take() else {
+            return;
+        };
+        done.outcomes.retain(|o| o.error.is_none());
+        for (l, checked) in self.leftovers.iter().zip(self.checked.iter_mut()) {
+            *checked &= !done
+                .outcomes
+                .iter()
+                .any(|o| o.group == l.group && o.display == l.display);
+        }
+        done.cancelled = false;
+        self.earlier = Some(done);
+    }
+
     /// Demo mode: invented leftovers, adapted to the program's name.
     pub fn demo_review(&mut self) {
         self.simulated = true;
@@ -309,13 +330,37 @@ impl Wizard {
             })
             .collect();
         let bytes_freed = outcomes.iter().map(|o| o.size).sum();
-        self.summary = Some(Summary {
+        let summary = Summary {
             outcomes,
             bytes_freed,
             cancelled: false,
+        };
+        self.summary = Some(match self.earlier.take() {
+            Some(earlier) => joined(earlier, summary),
+            None => summary,
         });
         self.step = Step::Done;
     }
+
+    /// Demo mode: one folder was still in use.
+    pub fn demo_failed(&mut self) {
+        self.demo_finish();
+        if let Some(s) = self.summary.as_mut() {
+            if let Some(o) = s.outcomes.first_mut() {
+                s.bytes_freed -= o.size;
+                o.error =
+                    Some("It is in use by another program. In use by Photo Studio Helper.".into());
+            }
+        }
+    }
+}
+
+/// The result of two tries, as one.
+fn joined(mut earlier: Summary, later: Summary) -> Summary {
+    earlier.outcomes.extend(later.outcomes);
+    earlier.bytes_freed += later.bytes_freed;
+    earlier.cancelled = later.cancelled;
+    earlier
 }
 
 fn clean(r: &UninstallReport) -> bool {
@@ -335,10 +380,9 @@ fn group_icon(g: Group) -> Icon {
 impl App {
     /// The denylist plus the folders of the programs that stay installed.
     fn wizard_guard(&self, w: &Wizard) -> Guard {
-        let removing: HashSet<String> = w.items.iter().map(|p| p.id.clone()).collect();
         Guard::new(
             self.env.rules.clone(),
-            scan::others_from(&self.programs, &removing)
+            scan::others_from(&self.programs, &w.items)
                 .into_iter()
                 .map(|o| o.install_dir),
         )
@@ -384,23 +428,32 @@ impl App {
         self.wizard = Some(w);
     }
 
+    /// Closed after the uninstallers ran but before the review was finished:
+    /// the run still belongs in the history.
+    pub(super) fn record_unfinished(&mut self) {
+        let Some(w) = self.wizard.as_mut() else {
+            return;
+        };
+        if self.demo || w.reports.is_empty() || matches!(w.step, Step::Removing | Step::Done) {
+            return;
+        }
+        let entry = flow::history_entry(
+            &w.names(),
+            w.forced,
+            &w.reports,
+            &Summary::default(),
+            &w.backup,
+        );
+        w.reports.clear(); // never twice
+        if let Err(e) = backup::append_history(&self.env, entry) {
+            self.toast(e, true);
+        }
+    }
+
     pub(super) fn close_wizard(&mut self, ctx: &egui::Context) {
+        self.record_unfinished();
         if let Some(w) = self.wizard.take() {
             w.cancel.store(true, Ordering::SeqCst);
-            // Closed after the uninstallers ran but before the review was
-            // finished: the run still belongs in the history.
-            if !self.demo && matches!(w.step, Step::Check | Step::Review) && !w.reports.is_empty() {
-                let entry = flow::history_entry(
-                    &w.names(),
-                    w.forced,
-                    &w.reports,
-                    &Summary::default(),
-                    &w.backup,
-                );
-                if let Err(e) = backup::append_history(&self.env, entry) {
-                    self.toast(e, true);
-                }
-            }
             if self.demo && w.step == Step::Done {
                 // Make the demo feel real: the "removed" programs leave the list.
                 let gone: HashSet<&str> = w.items.iter().map(|p| p.id.as_str()).collect();
@@ -444,7 +497,10 @@ impl App {
                     w.step = Step::Check;
                 }
             }
-            WizMsg::ScanDone(found) => w.set_leftovers(found),
+            WizMsg::ScanDone(found, others) => {
+                w.others = others;
+                w.set_leftovers(found);
+            }
             WizMsg::ScanCancelled => {
                 w.scan_cancelled = true;
                 w.set_leftovers(Vec::new());
@@ -454,7 +510,10 @@ impl App {
                 w.status = s;
             }
             WizMsg::RemoveDone(summary, backup) => {
-                w.summary = Some(summary);
+                w.summary = Some(match w.earlier.take() {
+                    Some(earlier) => joined(earlier, summary),
+                    None => summary,
+                });
                 w.backup = backup;
                 w.step = Step::Done;
                 self.refresh_all(ctx);
@@ -532,18 +591,17 @@ impl App {
         w.status = "Starting the scan…".into();
         w.cancel = Arc::new(AtomicBool::new(false));
         let mut targets: Vec<ScanTarget> = Vec::new();
-        let mut removing: HashSet<String> = HashSet::new();
+        let mut removing: Vec<Program> = Vec::new();
         for (i, p) in w.items.iter().enumerate() {
             if w.include.get(i).copied().unwrap_or(true) {
                 targets.push(ScanTarget::from_program(p));
-                removing.insert(p.id.clone());
+                removing.push(p.clone());
             }
         }
         if let Some(t) = &w.folder_target {
             targets.push(t.clone());
         }
-        w.others = scan::others_from(&self.programs, &removing);
-        let (others, depth, cancel) = (w.others.clone(), w.depth, w.cancel.clone());
+        let (depth, cancel, known) = (w.depth, w.cancel.clone(), self.programs.clone());
         let (tx, env, c) = (self.tx.clone(), self.env.clone(), ctx.clone());
         std::thread::spawn(move || {
             let mut last = std::time::Instant::now();
@@ -555,11 +613,18 @@ impl App {
                     c.request_repaint();
                 }
             };
+            // Read the list again: it may have changed since UnForge was opened,
+            // and it decides which folders must be left alone.
+            let mut list = programs::load(&env);
+            if list.is_empty() {
+                list = known;
+            }
+            let others = scan::others_from(&list, &removing);
             let found = flow::scan_all(&env, &targets, &others, depth, &cancel, &mut progress);
             let msg = if cancel.load(Ordering::SeqCst) {
                 WizMsg::ScanCancelled
             } else {
-                WizMsg::ScanDone(found)
+                WizMsg::ScanDone(found, others)
             };
             let _ = tx.send(Msg::Wizard(msg));
             c.request_repaint();
@@ -586,7 +651,12 @@ impl App {
         );
         let (recycle, cancel, backup, label) =
             (w.recycle, w.cancel.clone(), w.backup.take(), w.label());
-        let (names, forced, reports) = (w.names(), w.forced, w.reports.clone());
+        // A second try gets its own history entry, without the uninstallers.
+        let reports = match &w.earlier {
+            Some(_) => Vec::new(),
+            None => w.reports.clone(),
+        };
+        let (names, forced) = (w.names(), w.forced);
         let (tx, env, c) = (self.tx.clone(), self.env.clone(), ctx.clone());
         std::thread::spawn(move || {
             let mut backup = backup.or_else(|| BackupSet::create(&env, &label).ok());
@@ -724,6 +794,12 @@ impl App {
                 }
             }
             Act::AskDelete => self.wizard_ask_delete(),
+            Act::RetryFailed => {
+                if let Some(w) = self.wizard.as_mut() {
+                    w.keep_only_unfinished();
+                }
+                self.wizard_delete_selected(&ctx);
+            }
             Act::CloseRunning => self.wizard_close_running(),
             Act::CheckRunning => {
                 if let Some(mut w) = self.wizard.take() {
@@ -1697,7 +1773,12 @@ fn draw_review(ui: &mut Ui, w: &mut Wizard, demo: bool) -> Act {
                     .font(semibold(14.5)),
             );
             ui.label(
-                RichText::new(format!("{} will be freed", fmt_size(selected_size))).color(p.muted),
+                RichText::new(if w.recycle {
+                    format!("{} to the Recycle Bin", fmt_size(selected_size))
+                } else {
+                    format!("{} will be freed", fmt_size(selected_size))
+                })
+                .color(p.muted),
             );
         });
         ui.add_space(12.0);
@@ -1778,7 +1859,10 @@ fn draw_done(ui: &mut Ui, w: &mut Wizard, demo: bool) -> Act {
                     let headline = if summary.cancelled {
                         "Stopped before everything was removed".to_string()
                     } else if failed > 0 {
-                        format!("Done, but {failed} items could not be removed")
+                        format!(
+                            "Done, but {failed} item{} could not be removed",
+                            if failed == 1 { "" } else { "s" }
+                        )
                     } else if removed > 0 {
                         format!("{} and its leftovers are gone", w.label())
                     } else if w.reports.iter().any(clean) {
@@ -1799,7 +1883,12 @@ fn draw_done(ui: &mut Ui, w: &mut Wizard, demo: bool) -> Act {
             });
             ui.horizontal(|ui| {
                 stat(ui, &removed.to_string(), "items removed", p.accent);
-                stat(ui, &fmt_size(summary.bytes_freed), "space freed", p.text);
+                let freed = if w.recycle {
+                    "in the Recycle Bin"
+                } else {
+                    "space freed"
+                };
+                stat(ui, &fmt_size(summary.bytes_freed), freed, p.text);
                 stat(
                     ui,
                     &failed.to_string(),
@@ -1913,6 +2002,15 @@ fn draw_done(ui: &mut Ui, w: &mut Wizard, demo: bool) -> Act {
                     .clicked()
             {
                 act = Act::OpenBackup;
+            }
+            if (failed > 0 || summary.cancelled)
+                && widgets::ghost_button(ui, &Icon::REFRESH.with("Try again"))
+                    .on_hover_text(
+                        "Tries only what is still there. Close the programs that use it first.",
+                    )
+                    .clicked()
+            {
+                act = Act::RetryFailed;
             }
         });
     });
@@ -2045,5 +2143,44 @@ impl App {
             auto.stage = next;
             self.auto = Some(auto);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_try_takes_only_what_is_left() {
+        let mut w = Wizard::new(Vec::new(), true, &Settings::default(), false);
+        w.set_leftovers(demo::leftovers());
+        w.checked.iter_mut().for_each(|c| *c = true);
+        w.checked[3] = false; // the user kept this one
+        let outcome = |i: usize, error: Option<&str>| Outcome {
+            group: w.leftovers[i].group,
+            display: w.leftovers[i].display.clone(),
+            size: 10,
+            error: error.map(String::from),
+        };
+        w.summary = Some(Summary {
+            outcomes: vec![outcome(0, None), outcome(1, Some("in use"))],
+            bytes_freed: 10,
+            cancelled: true,
+        });
+        w.keep_only_unfinished();
+        assert!(!w.checked[0] && w.checked[1] && w.checked[2] && !w.checked[3]);
+        let later = Summary {
+            outcomes: vec![Outcome {
+                group: w.leftovers[1].group,
+                display: w.leftovers[1].display.clone(),
+                size: 10,
+                error: None,
+            }],
+            bytes_freed: 10,
+            cancelled: false,
+        };
+        let all = joined(w.earlier.take().unwrap(), later);
+        assert_eq!((all.removed(), all.failed(), all.bytes_freed), (2, 0, 20));
+        assert!(!all.cancelled);
     }
 }

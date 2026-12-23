@@ -52,7 +52,7 @@ impl Settings {
         guard_write()?;
         std::fs::create_dir_all(&env.app_dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(env.app_dir.join("settings.json"), json)
+        crate::util::write_atomic(&env.app_dir.join("settings.json"), &json)
             .map_err(|e| format!("Could not save settings: {e}"))
     }
 }

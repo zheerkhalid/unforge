@@ -13,7 +13,6 @@ use crate::model::{Program, RegKeyRef};
 use crate::reg::sandbox::{set_dword, set_string, wipe, TEST_ROOT};
 use crate::scan::{Action, Group, Leftover, ScanTarget};
 use crate::{flow, lnk, programs, reg, remove, scan, startup};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -378,8 +377,7 @@ fn run_inner(ctx: &mut Ctx, test_recycle_bin: bool) -> Result<(), String> {
     ctx.step("backed up the entry, ran the fake uninstaller and waited for its child process");
 
     // ---- 6. Leftover scan ------------------------------------------------------------
-    let removing: HashSet<String> = [fake.id.clone()].into_iter().collect();
-    let others = scan::others_from(&list, &removing);
+    let others = scan::others_from(&list, std::slice::from_ref(&fake));
     let target = ScanTarget::from_program(&fake);
     let found = flow::scan_all(
         &ctx.env,
@@ -715,7 +713,7 @@ fn run_inner(ctx: &mut Ctx, test_recycle_bin: bool) -> Result<(), String> {
         forced_target.name == "UnForgeTest Portable Tool",
         "the folder name becomes the program name",
     )?;
-    let others = scan::others_from(&list, &HashSet::new());
+    let others = scan::others_from(&list, &[]);
     let forced_found = flow::scan_all(
         &ctx.env,
         &[forced_target],

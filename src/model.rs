@@ -135,6 +135,8 @@ pub struct Program {
     pub install_location: String,
     pub uninstall_string: String,
     pub quiet_uninstall_string: String,
+    /// The program's own "change" command, empty when it has none or forbids it.
+    pub modify_command: String,
     pub display_icon: String,
     pub url: String,
     pub size_bytes: Option<u64>,

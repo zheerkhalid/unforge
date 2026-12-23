@@ -117,9 +117,53 @@ pub fn delete_path(path: &Path, guard: &Guard, recycle: bool) -> Result<(), Stri
     }
 }
 
+/// Asks a service to stop until Windows says it is not running (1062), is gone
+/// or refuses. `0` and 1061 mean it is still on its way down.
+fn wait_stopped(
+    mut stop: impl FnMut() -> Result<i32, String>,
+    pause: std::time::Duration,
+    tries: usize,
+) {
+    for _ in 0..tries {
+        match stop() {
+            Ok(0 | 1061) => std::thread::sleep(pause),
+            _ => return,
+        }
+    }
+}
+
+/// Services and tasks go first: a running service keeps its own files locked.
+fn turn(group: Group) -> u8 {
+    match group {
+        Group::Services => 0,
+        Group::Tasks => 1,
+        Group::Files => 2,
+        Group::Shortcuts => 3,
+        Group::Registry => 4,
+    }
+}
+
+/// Adds the programs that keep a file or folder open to an error message.
+fn name_users(error: String, users: &[String]) -> String {
+    match users {
+        [] => error,
+        [one] => format!("{error} In use by {one}."),
+        [first, second] => format!("{error} In use by {first} and {second}."),
+        [first, second, rest @ ..] => format!(
+            "{error} In use by {first}, {second} and {} more.",
+            rest.len()
+        ),
+    }
+}
+
 fn delete_service(name: &str) -> Result<(), String> {
     guard_write()?;
-    let _ = sys::run_hidden("sc.exe", &["stop".into(), name.to_string()]);
+    // Its files are deleted next, so wait until it has really stopped.
+    wait_stopped(
+        || sys::run_hidden("sc.exe", &["stop".into(), name.to_string()]).map(|o| o.code),
+        std::time::Duration::from_millis(400),
+        25,
+    );
     let out = sys::run_hidden("sc.exe", &["delete".into(), name.to_string()])?;
     match out.code {
         0 => Ok(()),
@@ -173,8 +217,8 @@ pub fn remove(
     }
     let mut order: Vec<&Leftover> = items.iter().collect();
     order.sort_by(|a, b| {
-        a.group
-            .cmp(&b.group)
+        turn(a.group)
+            .cmp(&turn(b.group))
             .then(path_depth(b).cmp(&path_depth(a)))
     });
     let total = order.len();
@@ -186,7 +230,13 @@ pub fn remove(
         }
         progress(i, total, &item.display);
         let result = match &item.action {
-            Action::Path(path) => delete_path(path, guard, recycle),
+            Action::Path(path) => delete_path(path, guard, recycle).map_err(|e| {
+                if guard.allows(&path.to_string_lossy()) {
+                    name_users(e, &sys::used_by(path))
+                } else {
+                    e
+                }
+            }),
             Action::Key(key) if !reg::exists(key) => Ok(()), // already gone
             Action::Key(key) => match backup.as_mut() {
                 Some(set) => set
@@ -270,6 +320,73 @@ mod tests {
         );
         assert_eq!((s.removed(), s.failed(), s.bytes_freed), (1, 0, 1));
         assert!(!dir.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn services_are_stopped_before_files_go() {
+        let mut codes = vec![0, 1061, 1062, 0].into_iter();
+        let mut asked = 0;
+        wait_stopped(
+            || {
+                asked += 1;
+                Ok(codes.next().unwrap())
+            },
+            std::time::Duration::ZERO,
+            25,
+        );
+        assert_eq!(asked, 3);
+        let mut asked = 0;
+        wait_stopped(
+            || {
+                asked += 1;
+                Ok(0)
+            },
+            std::time::Duration::ZERO,
+            5,
+        );
+        assert_eq!(asked, 5);
+        assert!(turn(Group::Services) < turn(Group::Files));
+        assert!(turn(Group::Tasks) < turn(Group::Files));
+        assert!(turn(Group::Files) < turn(Group::Registry));
+    }
+
+    #[test]
+    fn a_locked_file_names_who_uses_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = temp("inuse");
+        let dir = base.join("App");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("open.log");
+        std::fs::write(&file, b"x").unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&file)
+            .unwrap();
+        let guard = Guard::new(PathRules::default(), Vec::new());
+        let cancel = AtomicBool::new(false);
+        let run = || {
+            remove(
+                &[item(&dir, 1)],
+                &guard,
+                false,
+                &mut None,
+                &cancel,
+                &mut |_, _, _| {},
+            )
+        };
+        let s = run();
+        assert_eq!((s.removed(), s.failed(), s.bytes_freed), (0, 1, 0));
+        let error = s.outcomes[0].error.clone().unwrap();
+        assert!(error.contains("In use by "), "{error}");
+        drop(held);
+        assert_eq!(run().removed(), 1);
+        assert_eq!(name_users("E.".into(), &[]), "E.");
+        assert_eq!(
+            name_users("E.".into(), &["A".into(), "B".into(), "C".into()]),
+            "E. In use by A, B and 1 more."
+        );
         std::fs::remove_dir_all(&base).unwrap();
     }
 

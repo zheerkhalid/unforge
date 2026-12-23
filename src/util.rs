@@ -100,6 +100,21 @@ pub fn path_within(path: &str, dir: &str) -> bool {
     !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
 }
 
+/// Writes a file in one go: a crash or a full disk leaves the old file as it was.
+pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".new");
+    let tmp = std::path::PathBuf::from(tmp);
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
 /// Turns arbitrary text into something safe to use as a file name.
 pub fn safe_file_name(s: &str) -> String {
     let cleaned: String = s

@@ -55,6 +55,11 @@ fn program(
         publisher: publisher.into(),
         version: version.into(),
         uninstall_string: format!("\"{folder}\\unins000.exe\""),
+        modify_command: if size_mb >= 500 {
+            format!("\"{folder}\\setup.exe\" /modify")
+        } else {
+            String::new()
+        },
         display_icon: String::new(),
         url: String::new(),
         size_bytes: Some(size_mb * MB),

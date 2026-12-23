@@ -154,6 +154,31 @@ impl PathRules {
         }
     }
 
+    /// True when `path` sits where people keep their own folders: directly on a
+    /// drive (`D:\\Games`), in a user profile, or on the desktop and the like.
+    pub fn is_open_ground(&self, path: &str) -> bool {
+        let n = norm_path(path);
+        let Some((parent, _)) = n.rsplit_once('\\') else {
+            return false;
+        };
+        if parent.len() == 2 && parent.ends_with(':') {
+            return true;
+        }
+        self.users_dirs
+            .iter()
+            .filter_map(|u| parent.strip_prefix(&format!("{u}\\")))
+            .any(|rest| {
+                let mut parts = rest.split('\\').skip(1);
+                match (parts.next(), parts.next()) {
+                    (None, _) => true,
+                    (Some(sub), None) => {
+                        matches!(sub, "desktop" | "documents" | "downloads" | "onedrive")
+                    }
+                    _ => false,
+                }
+            })
+    }
+
     /// True when `path` must never be deleted, whatever matched it.
     pub fn is_protected(&self, path: &str) -> bool {
         let n = norm_path(path);
@@ -612,8 +637,35 @@ impl Matcher {
     /// publisher's folder, which makes short product names trustworthy.
     pub fn match_name(&self, candidate: &str, in_publisher: bool) -> Option<Confidence> {
         let c = name_key(candidate, NAME_STOP);
-        self.match_key(&c, in_publisher)
-            .map(|conf| self.cap_for_siblings(&c, conf))
+        let conf = self
+            .match_key(&c, in_publisher)
+            .map(|conf| self.cap_for_siblings(&c, conf))?;
+        // A program named like its publisher: with other programs of that
+        // publisher installed, the folder of that name is theirs too.
+        if self.named_like_shared_publisher(candidate, in_publisher) {
+            return Some(Confidence::Low);
+        }
+        Some(conf)
+    }
+
+    fn named_like_shared_publisher(&self, candidate: &str, in_publisher: bool) -> bool {
+        // "Runner 3.11" names one version, "Runner" everything of that publisher.
+        let numbered = name_key(candidate, PUBLISHER_STOP)
+            .nums
+            .iter()
+            .any(|n| !self.publisher.nums.contains(n));
+        !in_publisher && self.publisher_shared && !numbered && self.is_publisher(candidate)
+    }
+
+    /// Why "Unsure" matches of this program are not trusted, if there is a
+    /// reason that holds for all of them.
+    pub fn low_note(&self) -> Option<String> {
+        if let Some(other) = self.sibling() {
+            return Some(format!("{other} is still installed and may share it"));
+        }
+        (self.publisher_shared && self.publisher.core == self.name.core).then(|| {
+            "other programs of this publisher are still installed and may share it".to_string()
+        })
     }
 
     fn match_key(&self, c: &NameKey, in_publisher: bool) -> Option<Confidence> {
@@ -757,6 +809,28 @@ pub(crate) fn test_rules() -> PathRules {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_named_like_its_publisher_does_not_claim_the_shared_folder() {
+        let target = Target {
+            name: "Contoso".into(),
+            publisher: "Contoso Ltd".into(),
+            install_dir: None,
+        };
+        let other = Other {
+            name: "Contoso Notes".into(),
+            publisher: "Contoso Ltd".into(),
+            install_dir: String::new(),
+        };
+        let shared = Matcher::new(&target, &[other]);
+        assert_eq!(shared.match_name("Contoso", false), Some(Confidence::Low));
+        assert!(shared.low_note().is_some());
+        // Inside the publisher's folder it is the program's own folder.
+        assert_eq!(shared.match_name("Contoso", true), Some(Confidence::High));
+        let alone = Matcher::new(&target, &[]);
+        assert_eq!(alone.match_name("Contoso", false), Some(Confidence::High));
+        assert!(alone.low_note().is_none());
+    }
 
     #[test]
     fn denylist_blocks_roots_and_system_folders() {

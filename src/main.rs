@@ -10,7 +10,7 @@ const USAGE: &str = "UnForge
   UnForge.exe --demo               show invented data; nothing on this PC is changed
   UnForge.exe --screenshot <png>   render the window to a PNG and exit
         [--view programs|details|selection|store|startup|broken|history|settings|about|
-                wizard|wizard-prepare|wizard-done] [--light]
+                wizard|wizard-prepare|wizard-done|wizard-failed] [--light]
         (the view can also be set with the UNFORGE_VIEW environment variable)
   UnForge.exe --selftest [--recycle]
                                    install a fake program in a temp folder and a throwaway

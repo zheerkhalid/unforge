@@ -175,12 +175,37 @@ pub fn save_history(env: &Env, entries: &[HistoryEntry]) -> Result<(), String> {
     guard_write()?;
     std::fs::create_dir_all(&env.app_dir).map_err(|e| e.to_string())?;
     let json = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
-    std::fs::write(history_path(env), json).map_err(|e| format!("Could not save the history: {e}"))
+    crate::util::write_atomic(&history_path(env), &json)
+        .map_err(|e| format!("Could not save the history: {e}"))
 }
 
 /// Adds an entry at the top of the history (newest first).
+///
+/// The history is the way back to the registry backups, so a file that cannot
+/// be read is never replaced: a damaged one is kept as `history.damaged-*.json`.
 pub fn append_history(env: &Env, entry: HistoryEntry) -> Result<(), String> {
-    let mut all = load_history(env);
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ONE_AT_A_TIME.lock();
+    guard_write()?;
+    let path = history_path(env);
+    let mut all: Vec<HistoryEntry> = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(format!(
+                "Could not read the history, so nothing was added: {e}"
+            ))
+        }
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(list) => list,
+            Err(_) => {
+                let stamp = sys::timestamp().replace(' ', "_").replace(':', "-");
+                let kept = env.app_dir.join(format!("history.damaged-{stamp}.json"));
+                std::fs::rename(&path, &kept)
+                    .map_err(|e| format!("The history file is damaged and was left alone: {e}"))?;
+                Vec::new()
+            }
+        },
+    };
     all.insert(0, entry);
     all.truncate(500);
     save_history(env, &all)
@@ -216,6 +241,16 @@ mod tests {
         assert_eq!(load_history(&env)[0].time, "t");
         std::fs::write(history_path(&env), "not json").unwrap();
         assert!(load_history(&env).is_empty());
+        // A damaged history is kept next to the new one, not overwritten.
+        append_history(&env, HistoryEntry::default()).unwrap();
+        assert_eq!(load_history(&env).len(), 1);
+        let kept: Vec<_> = std::fs::read_dir(&env.app_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("damaged"))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(kept[0].path()).unwrap(), "not json");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

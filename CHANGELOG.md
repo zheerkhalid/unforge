@@ -3,6 +3,31 @@
 All notable changes to UnForge are listed here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-23
+
+### Added
+
+- **Change or repair**: programs whose setup can change or repair the installation have a "Change or repair…" button in the details panel and in the right-click menu. It opens the program's own setup, as Windows' list of apps does.
+- **Who is using it**: when a file or folder cannot be removed because it is open, the summary names the program that has it open.
+- **Try again** on the last page: close that program and remove what was left, without scanning again.
+
+### Changed
+
+- Services and scheduled tasks are now removed before the files, and UnForge waits for a service to stop, so its files are no longer in use when their turn comes.
+- The leftover scan reads the list of installed programs again just before it starts, so a program installed in the meantime is respected.
+- "Restart as administrator" is switched off while something is being uninstalled or removed.
+
+### Fixed
+
+- **A shared folder could be ticked as Safe** when a program has the same name as its publisher and other programs of that publisher stay installed. It is now shown as Unsure, with the reason.
+- **An install folder that holds more than the program**, such as a folder directly on a drive or in your user folder, was offered as Safe. It is now Likely, unticked, with the reason.
+- **Leftovers of programs that do not name their install folder** were missed. The folder is now taken from the uninstaller or the icon.
+- **Files too large for the Recycle Bin** could be deleted for good without a word. Windows now asks first, and a file you keep is reported as kept.
+- **Closing the window during an uninstall or removal** lost the history entry. UnForge now stops after the current item, writes the history and then closes.
+- **The history could be lost** when its file could not be read at that moment or was damaged. It is no longer overwritten, and a damaged file is kept next to the new one.
+- Settings and history are saved in one step, so a crash or a full disk cannot leave half a file.
+- Windows' own tools are started by their full path in System32, and their messages are readable on PCs whose language is not English.
+
 ## [1.1.1] - 2026-12-19
 
 ### Changed

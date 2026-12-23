@@ -3,7 +3,7 @@
 
 use super::theme::{self, pal, pal_ctx, regular, semibold, Icon};
 use super::widgets;
-use super::wizard::{WizMsg, Wizard};
+use super::wizard::{Step, WizMsg, Wizard};
 use crate::backup::{self, HistoryEntry};
 use crate::env::{self, Env};
 use crate::extensions::{self, Extension};
@@ -161,6 +161,9 @@ pub struct App {
     pub(super) scroll_to: Option<f32>,
 
     pub(super) wizard: Option<Wizard>,
+    /// The window was closed while something was being removed: close as soon
+    /// as that has stopped and is in the history.
+    closing: Option<Instant>,
     pub(super) confirm: Option<Confirm>,
     pub(super) about_open: bool,
     pub(super) toasts: Vec<Toast>,
@@ -268,6 +271,7 @@ impl App {
             list_scroll: (0.0, 0.0),
             scroll_to: None,
             wizard: None,
+            closing: None,
             confirm: None,
             about_open: false,
             toasts: Vec::new(),
@@ -326,7 +330,8 @@ impl App {
                     self.checked.insert(p.id.clone());
                 }
             }
-            "wizard" | "wizard-prepare" | "wizard-done" | "wizard-running" | "confirm"
+            "wizard" | "wizard-prepare" | "wizard-done" | "wizard-running" | "wizard-failed"
+            | "confirm"
                 if self.demo =>
             {
                 if let Some(p) = self
@@ -343,6 +348,10 @@ impl App {
                             w.demo_finish();
                         }
                         "wizard-running" => w.demo_running(),
+                        "wizard-failed" => {
+                            w.demo_review();
+                            w.demo_failed();
+                        }
                         _ => {}
                     }
                     self.wizard = Some(w);
@@ -715,6 +724,42 @@ impl App {
         }
     }
 
+    /// Closing the window in the middle of an uninstall: stop at the next safe
+    /// point first, so that what was done ends up in the history.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if self.demo {
+            return;
+        }
+        let busy = self
+            .wizard
+            .as_ref()
+            .is_some_and(|w| matches!(w.step, Step::Running | Step::Removing));
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if let Some(w) = &self.wizard {
+                w.cancel.store(true, Ordering::SeqCst);
+                w.stop_wait.store(true, Ordering::SeqCst);
+            }
+            // Asked again after a while: something is stuck, let go.
+            let stuck = self.closing.is_some_and(|t| t.elapsed().as_secs() > 15);
+            if busy && !stuck {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.closing.is_none() {
+                    self.closing = Some(Instant::now());
+                    self.toast("Stopping, then UnForge closes…", false);
+                }
+                return;
+            }
+            self.record_unfinished();
+        } else if self.closing.is_some() {
+            if busy {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            } else {
+                self.record_unfinished();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
         let Some(shot) = &mut self.shot else { return };
         ctx.request_repaint();
@@ -845,7 +890,8 @@ impl App {
                             widgets::badge(ui, &Icon::SHIELD.with("Administrator"), p.accent)
                                 .on_hover_text("UnForge runs with administrator rights and can remove programs installed for all users.");
                         } else {
-                            if widgets::ghost_button(ui, "Restart as administrator").clicked() {
+                            let busy = self.wizard.as_ref().is_some_and(|w| !w.can_close());
+                            if widgets::ghost_button_enabled(ui, "Restart as administrator", !busy).clicked() {
                                 match sys::restart_as_admin() {
                                     Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                                     Err(e) => self.toast(e, true),
@@ -1236,6 +1282,7 @@ impl eframe::App for App {
         self.handle_keys(ctx);
         self.handle_screenshot(ctx);
         self.autopilot(ctx);
+        self.handle_close(ctx);
         if self.tab == Tab::Startup && !self.startup_loaded {
             self.reload_startup(ctx);
         }

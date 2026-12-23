@@ -118,6 +118,16 @@ pub fn parse_entry(
         Source::Store => "store",
     };
 
+    // The same rule Windows uses for its own "Modify" button.
+    let modify_command = if get_num(v, "nomodify") == Some(1) {
+        String::new()
+    } else {
+        match (&msi_product_code, get_str(v, "modifypath")) {
+            (Some(code), _) => format!("msiexec.exe /I{code}"),
+            (None, command) => command,
+        }
+    };
+
     Some(Program {
         id: format!("{id_prefix}:{key_name}"),
         name,
@@ -129,6 +139,7 @@ pub fn parse_entry(
             .to_string(),
         uninstall_string,
         quiet_uninstall_string: get_str(v, "quietuninstallstring"),
+        modify_command,
         display_icon: get_str(v, "displayicon"),
         url: {
             let u = get_str(v, "urlinfoabout");
@@ -210,6 +221,7 @@ pub fn dedupe(programs: Vec<Program>) -> Vec<Program> {
                 fill!(install_location);
                 fill!(uninstall_string);
                 fill!(quiet_uninstall_string);
+                fill!(modify_command);
                 fill!(display_icon);
                 fill!(url);
                 if best.size_bytes.is_none() {
@@ -427,10 +439,51 @@ pub fn plan_uninstall(p: &Program, want_quiet: bool) -> Option<Launch> {
     })
 }
 
+/// What to run for "Change or repair": the program's own setup window.
+pub fn plan_modify(p: &Program) -> Option<Launch> {
+    let c = split_command(&p.modify_command)?;
+    Some(Launch {
+        exe: c.exe,
+        args: c.args,
+        quiet: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{Hive, RegRoot, View};
+
+    #[test]
+    fn change_or_repair_follows_what_the_program_allows() {
+        let guid = "{11111111-2222-3333-4444-555555555555}";
+        let entry = |name: &str, extra: &[(&str, RawValue)]| {
+            let mut v = vals(&[("DisplayName", s("App"))]);
+            v.extend(vals(extra));
+            let p = parse_entry(key(name), name, Source::Machine64, &v).unwrap();
+            plan_modify(&p).map(|l| l.display())
+        };
+        let own = s("\"C:\\A B\\setup.exe\" /modify");
+        assert_eq!(entry("App", &[]), None);
+        let shown = entry("App", &[("ModifyPath", own.clone())]).unwrap();
+        assert!(
+            shown.contains("setup.exe") && shown.ends_with("/modify"),
+            "{shown}"
+        );
+        assert_eq!(
+            entry(
+                "App",
+                &[("ModifyPath", own), ("NoModify", RawValue::Num(1))]
+            ),
+            None
+        );
+        let msi = ("WindowsInstaller", RawValue::Num(1));
+        assert_eq!(
+            entry(guid, std::slice::from_ref(&msi)),
+            Some(format!("msiexec.exe /I{guid}"))
+        );
+        assert_eq!(entry(guid, &[msi, ("NoModify", RawValue::Num(1))]), None);
+    }
 
     fn root() -> RegRoot {
         RegRoot {

@@ -21,7 +21,7 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
   <img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-10C98F?style=flat-square&logo=shield&logoColor=white" />
   <img alt="Registry backup" src="https://img.shields.io/badge/registry-backed%20up%20first-086FA8?style=flat-square" />
   <img alt="Recycle Bin" src="https://img.shields.io/badge/deletes%20to-Recycle%20Bin-086FA8?style=flat-square" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-116%20passing-10C98F?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-127%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
 </p>
 
@@ -50,7 +50,7 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 - Instant search, sortable columns, real icons
 - Filters: Large, Recently installed, Installed long ago, Store apps, System components
 - Details panel: install folder, uninstall command, registry key
-- Right-click any program: uninstall, open its folder or registry key, copy its details
+- Right-click any program: uninstall, **change or repair**, open its folder or registry key, copy its details
 - Arrow keys, Space and Enter work in the list
 - Export the list to **CSV**, **HTML** or **JSON**
 
@@ -64,6 +64,7 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 - Runs the program's own uninstaller, quietly when it supports that
 - Scans for leftovers at three depths: **Safe**, **Moderate**, **Deep**
 - A summary of what was removed and how much space you got back
+- Names the program that still has a file open, with **Try again** once you have closed it
 
 </td>
 </tr>
@@ -116,6 +117,9 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
 <td colspan="2" align="center"><b>A warning when the program is still open</b><br><img src="docs/screenshots/still-running.png" alt="Still running warning" /></td>
 </tr>
 <tr>
+<td colspan="2" align="center"><b>What could not be removed, and which program has it open</b><br><img src="docs/screenshots/wizard-failed.png" alt="Items in use" /></td>
+</tr>
+<tr>
 <td width="50%" align="center"><b>Broken entries</b><br><img src="docs/screenshots/broken-entries.png" alt="Broken entries" /></td>
 <td width="50%" align="center"><b>History and backups</b><br><img src="docs/screenshots/history.png" alt="History" /></td>
 </tr>
@@ -163,7 +167,7 @@ Deleting the wrong folder is the worst thing an uninstaller can do, so the desig
 
 Good to know:
 
-- UnForge warns when the program is still open and can close it. Files that are locked by something else are reported as failed; there is no delete-on-restart yet.
+- UnForge warns when the program is still open and can close it. Files that are locked by something else are reported with the program that has them open, and **Try again** removes them once it is closed; there is no delete-on-restart yet.
 - **Close them now** ends a program at once, without asking it: save your work in it first.
 - Browser extensions are listed, not removed: remove them in the browser, so that it does not put them back.
 - The Changes tab compares the program list between two starts of UnForge. It does not watch installers while they run.

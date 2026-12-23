@@ -79,6 +79,8 @@ pub struct ScanTarget {
     /// Files known to belong to the program (uninstaller, icon); their folder
     /// can stand in for a missing install location if it is named after the program.
     pub hint_files: Vec<String>,
+    /// The user chose this folder by hand, so its place is not second-guessed.
+    pub picked: bool,
 }
 
 impl ScanTarget {
@@ -101,6 +103,7 @@ impl ScanTarget {
             uninstall_keys: p.reg_keys.clone(),
             store_family: p.appx_family_name.clone(),
             hint_files,
+            picked: false,
         }
     }
 
@@ -119,20 +122,48 @@ impl ScanTarget {
             name,
             publisher,
             install_location: folder.to_string_lossy().into_owned(),
+            picked: true,
             ..Default::default()
         }
     }
 }
 
+/// Where an installed program lives. Many entries do not say; the folder of the
+/// uninstaller or the icon then stands in, so that it is protected as well.
+fn home_of(p: &Program) -> String {
+    let location = sys::expand_env(&p.install_location);
+    if !location.trim().is_empty() {
+        return location;
+    }
+    let icon = icons::parse_icon_spec(&p.display_icon).map(|(file, _)| sys::expand_env(&file));
+    uninstaller_path(p)
+        .into_iter()
+        .chain(icon)
+        .filter(|f| Path::new(f).is_file())
+        .find_map(|f| {
+            Path::new(&f)
+                .parent()
+                .map(|d| d.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default()
+}
+
 /// Converts the programs that stay installed into the matcher's view of them.
-pub fn others_from(programs: &[Program], removing_ids: &HashSet<String>) -> Vec<Other> {
+/// A program can be listed under more than one key, so an entry that shares a
+/// key with something being removed is part of it.
+pub fn others_from(programs: &[Program], removing: &[Program]) -> Vec<Other> {
+    let goes = |p: &Program| {
+        removing
+            .iter()
+            .any(|r| r.id == p.id || r.reg_keys.iter().any(|k| p.reg_keys.contains(k)))
+    };
     programs
         .iter()
-        .filter(|p| !removing_ids.contains(&p.id) && !p.is_store())
+        .filter(|p| !p.is_store() && !goes(p))
         .map(|p| Other {
             name: p.name.clone(),
             publisher: p.publisher.clone(),
-            install_dir: sys::expand_env(&p.install_location),
+            install_dir: home_of(p),
         })
         .collect()
 }
@@ -355,6 +386,34 @@ fn resolve_install_dir(target: &ScanTarget, guard: &Guard, others: &[Other]) -> 
     None
 }
 
+/// Some installers record a folder that is not theirs alone, such as `D:\Games`
+/// or a folder on the desktop. In such places the folder has to be named after
+/// the program or its publisher to count as its own.
+fn own_folder(
+    dir: &str,
+    target: &ScanTarget,
+    rules: &crate::matcher::PathRules,
+    others: &[Other],
+) -> bool {
+    if !rules.is_open_ground(dir) {
+        return true;
+    }
+    let name = Path::new(dir)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let m = Matcher::new(
+        &Target {
+            name: target.name.clone(),
+            publisher: target.publisher.clone(),
+            install_dir: None,
+        },
+        others,
+    );
+    (m.distinctive() && m.match_name(&name, false).is_some())
+        || (m.is_publisher(&name) && !m.publisher_shared())
+}
+
 /// Runs the leftover scan for one program.
 #[allow(clippy::too_many_arguments)]
 pub fn scan(
@@ -370,7 +429,9 @@ pub fn scan(
         env.rules.clone(),
         others.iter().map(|o| o.install_dir.clone()),
     );
-    let install = resolve_install_dir(target, &guard, others);
+    let mut install = resolve_install_dir(target, &guard, others);
+    let doubtful =
+        install.take_if(|dir| !target.picked && !own_folder(dir, target, &guard.rules, others));
     let matcher = Matcher::new(
         &Target {
             name: target.name.clone(),
@@ -384,9 +445,7 @@ pub fn scan(
         guard: &guard,
         depth,
         program: &target.name,
-        low_note: matcher
-            .sibling()
-            .map(|other| format!("{other} is still installed and may share it")),
+        low_note: matcher.low_note(),
         items: Vec::new(),
         seen: HashSet::new(),
     };
@@ -400,6 +459,14 @@ pub fn scan(
             Group::Files,
             Confidence::High,
             "The program's install folder",
+        );
+    }
+    if let Some(dir) = &doubtful {
+        c.add_path(
+            Path::new(dir),
+            Group::Files,
+            Confidence::Medium,
+            "Recorded as the install folder, but it is not named after the program: check that nothing of yours is in it",
         );
     }
 
@@ -874,6 +941,78 @@ mod tests {
         );
         assert!(parse_tasks_xml("").is_empty());
         assert!(parse_tasks_xml("<!-- \\broken").is_empty());
+    }
+
+    #[test]
+    fn programs_without_a_recorded_folder_are_protected_too() {
+        let base = std::env::temp_dir().join(format!("unforge-home-{}", std::process::id()));
+        let vendor = base.join("Vendor");
+        std::fs::create_dir_all(vendor.join("Other")).unwrap();
+        let uninstaller = vendor.join("Other\\unins000.exe");
+        std::fs::write(&uninstaller, b"MZ").unwrap();
+        let other = Program {
+            id: "o".into(),
+            name: "Other".into(),
+            uninstall_string: format!("\"{}\"", uninstaller.display()),
+            ..Default::default()
+        };
+        let others = others_from(std::slice::from_ref(&other), &[]);
+        let guard = Guard::new(
+            Default::default(),
+            others.iter().map(|o| o.install_dir.clone()),
+        );
+        assert!(!guard.allows(&vendor.to_string_lossy()));
+        assert!(guard.allows(&base.join("Mine").to_string_lossy()));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_second_entry_of_the_removed_program_is_not_another_program() {
+        let root = crate::model::RegRoot {
+            hive: Hive::Hkcu,
+            view: crate::model::View::Default,
+            prefix: "Software".into(),
+        };
+        let key = |k: &str| RegKeyRef::new(&root, k);
+        let program = |id: &str, keys: &[&str]| Program {
+            id: id.into(),
+            name: "App".into(),
+            install_location: "C:\\Program Files\\App".into(),
+            reg_keys: keys.iter().map(|k| key(k)).collect(),
+            ..Default::default()
+        };
+        let removing = [program("a", &["U\\A", "U\\B"])];
+        let list = [program("b", &["U\\B"]), program("c", &["U\\C"])];
+        assert_eq!(others_from(&list, &removing).len(), 1);
+    }
+
+    #[test]
+    fn a_collection_folder_is_not_the_programs_own() {
+        let rules = crate::matcher::test_rules();
+        let own = |dir: &str, name: &str, publisher: &str| {
+            let t = ScanTarget {
+                name: name.into(),
+                publisher: publisher.into(),
+                ..Default::default()
+            };
+            own_folder(dir, &t, &rules, &[])
+        };
+        assert!(!own("D:\\Games", "Star Racer", "Northwind"));
+        assert!(!own(
+            "C:\\Users\\sam\\Desktop\\Work",
+            "Star Racer",
+            "Northwind"
+        ));
+        assert!(!own("C:\\Users\\sam\\Stuff", "Star Racer", "Northwind"));
+        assert!(own("D:\\Star Racer", "Star Racer", "Northwind"));
+        assert!(own("D:\\Northwind", "Star Racer", "Northwind"));
+        assert!(own("D:\\Games\\SR2", "Star Racer", "Northwind"));
+        assert!(own("C:\\Program Files\\SR", "Star Racer", "Northwind"));
+        assert!(own(
+            "C:\\Users\\sam\\AppData\\Local\\sr",
+            "Star Racer",
+            "Northwind"
+        ));
     }
 
     fn left(path: &str, conf: Confidence, dir: bool) -> Leftover {

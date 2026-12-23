@@ -4,7 +4,7 @@
 
 use crate::env::guard_write;
 use crate::parse::{exe_file_name, is_bare_tool};
-use crate::sys::{expand_env, wide};
+use crate::sys::{expand_env, system_tool, wide};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{PCWSTR, PWSTR};
@@ -63,11 +63,14 @@ fn is_console_tool(exe: &str) -> bool {
 /// `stop` is set (the processes are left alone in that case, never killed).
 pub fn run_and_wait(exe: &str, args: &str, stop: &AtomicBool) -> Result<RunOutcome, String> {
     guard_write()?;
-    let exe = expand_env(exe.trim());
+    let mut exe = expand_env(exe.trim());
     if exe.is_empty() {
         return Err("There is no uninstall command.".into());
     }
-    if !is_bare_tool(&exe) && !std::path::Path::new(&exe).exists() {
+    if is_bare_tool(&exe) {
+        exe = system_tool(&exe).ok_or_else(|| format!("The uninstaller was not found: {exe}"))?;
+    }
+    if !std::path::Path::new(&exe).exists() {
         return Err(format!("The uninstaller was not found: {exe}"));
     }
     let args = expand_env(args);
@@ -82,7 +85,11 @@ pub fn run_and_wait(exe: &str, args: &str, stop: &AtomicBool) -> Result<RunOutco
 }
 
 fn run_in_job(exe: &str, args: &str, stop: &AtomicBool) -> Result<RunOutcome, u32> {
-    let mut cmd = wide(&command_line(exe, args));
+    let mut line = command_line(exe, args);
+    if let (Some(rest), Some(cmd)) = (line.strip_prefix("cmd.exe "), system_tool("cmd.exe")) {
+        line = format!("{cmd} {rest}");
+    }
+    let mut cmd = wide(&line);
     let si = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -314,6 +321,7 @@ mod tests {
         let err = run_and_wait("C:\\definitely\\missing\\unins000.exe", "", &stop).unwrap_err();
         assert!(err.contains("not found"), "{err}");
         assert!(run_and_wait("  ", "", &stop).is_err());
+        assert!(run_and_wait("unforge-no-such-tool.exe", "", &stop).is_err());
     }
 
     #[test]
