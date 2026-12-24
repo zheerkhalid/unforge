@@ -23,6 +23,7 @@ It runs a program's own uninstaller, then finds the files, folders, registry ent
   <img alt="Recycle Bin" src="https://img.shields.io/badge/deletes%20to-Recycle%20Bin-086FA8?style=flat-square" />
   <img alt="Tests" src="https://img.shields.io/badge/tests-127%20passing-10C98F?style=flat-square" />
   <img alt="Made by Zheer Khalid" src="https://img.shields.io/badge/made%20by-Zheer%20Khalid-FF5A4E?style=flat-square" />
+  <a href="https://rustyard.store/apps/unforge/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a>
 </p>
 
 [**Features**](#-features) ·
